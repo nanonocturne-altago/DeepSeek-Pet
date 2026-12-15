@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "A floating desktop pet for the DeepSeek Harness Web UI: idle breathing, occasional direction turns, random actions, and screen wandering.",
   "keywords": [
     "dsh",
@@ -147,7 +147,7 @@
         "CFBundleDisplayName": "DeepSeek娘相随"
       },
       "artifactName": "DeepSeekPet-${version}-mac-${arch}.${ext}",
-      "timestamp": null
+      "timestamp": "none"
     },
     "win": {
       "target": [

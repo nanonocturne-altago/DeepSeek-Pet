@@ -77,6 +77,10 @@ interface Ledger {
   todayUsage: number;
   /** 历史归档：date → 当天用量；最多保留最近 30 天（recordLedgerUsage 内裁剪） */
   history: Record<string, number>;
+  /** 当天使用过的提供方 id 列表（用量记录悬停提示用；按首次记账顺序） */
+  todayProviders?: string[];
+  /** 历史归档：date → 当天用过的提供方 id 列表（与 history 平行） */
+  historyProviders?: Record<string, string[]>;
 }
 
 /** 今日日期键（YYYY-MM-DD，宿主本地时区）——账本按此切分与归档 */
@@ -110,20 +114,29 @@ function writeLedger(ledgerPath: string, led: Ledger): void {
  * 记账模式：每次观测到余额后累计当天用量（余额下降差值；充值不扣减；跨天归档）。
  * @param currentBalance 本次观测到的余额（元）
  * @param ledgerPath 账本文件路径（$DSH_HOME/dsh-pet/.dshw-usage.json）
+ * @param provider 本次观测使用的提供方 id（记录进当天 providers，供用量记录悬停提示）
  * @returns 当天累计用量（元）
  */
-export function recordLedgerUsage(currentBalance: number, ledgerPath: string): number {
+export function recordLedgerUsage(currentBalance: number, ledgerPath: string, provider?: string): number {
   const t = todayKey();
   const led = readLedger(ledgerPath);
+  const noteProvider = (list: string[] | undefined, p: string | undefined): string[] => {
+    const arr = Array.isArray(list) ? list : [];
+    if (p && arr.indexOf(p) === -1) arr.push(p);
+    return arr;
+  };
   if (led.date !== t) {
-    // 跨天：把旧账当天用量归档进 history，再重置当日基准与用量
+    // 跨天：把旧账当天用量与提供方归档进 history，再重置当日基准与用量
     if (led.date && typeof led.todayUsage === 'number') {
       led.history = led.history || {};
       led.history[led.date] = led.todayUsage;
+      led.historyProviders = led.historyProviders || {};
+      led.historyProviders[led.date] = Array.isArray(led.todayProviders) ? led.todayProviders.slice() : [];
     }
     led.date = t;
     led.lastBalance = currentBalance;
     led.todayUsage = 0;
+    led.todayProviders = [];
   } else {
     // 同日：余额下降 → 差值计入今日用量；余额上升（充值）不扣减，只更新基准
     const prev = typeof led.lastBalance === 'number' ? led.lastBalance : currentBalance;
@@ -132,11 +145,16 @@ export function recordLedgerUsage(currentBalance: number, ledgerPath: string): n
     }
     led.lastBalance = currentBalance;
   }
-  // 归档只保留最近 30 天（按日期键升序删除最旧）
+  // 无论跨天与否，本次观测的提供方都记入当天列表（余额上升也记录：换了厂商重查也算用过）
+  led.todayProviders = noteProvider(led.todayProviders, provider);
+  // 归档只保留最近 30 天（按日期键升序删除最旧；providers 平行裁剪）
   const keys = Object.keys(led.history || {}).sort();
   while (keys.length > 30) {
     const k = keys.shift();
-    if (k !== undefined) delete led.history[k];
+    if (k !== undefined) {
+      delete led.history[k];
+      if (led.historyProviders) delete led.historyProviders[k];
+    }
   }
   writeLedger(ledgerPath, led);
   return typeof led.todayUsage === 'number' ? led.todayUsage : 0;

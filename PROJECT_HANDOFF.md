@@ -1,48 +1,74 @@
-# DeepSeekPet 项目交接文档（给新对话的引导）
+# DeepSeekPet 0.2.3 构建与维护
 
-## 项目是什么
-- 「DeepSeek 娘」桌面宠物：从 DSH 插件（dsh-pet）演进出的独立 Electron 应用（macOS + Windows）
-- 功能：透明置顶宠物、动画播放引擎（webm/GIF/APNG/PNG）、余额气泡（DeepSeek API 实时 / 本地记账）、汉堡菜单、音效、DIY 动画与音效、系统托盘（Win）/程序坞（mac）
+独立桌面版共用一份源码。Electron 主进程入口是 `electron/main.cjs`，本地 HTTP 服务在 `electron/server.cjs`。esbuild 把 `electron/renderer/main.ts` 和 `src/client/` 的渲染逻辑打包为 `dist/renderer.js`。DSH 插件由 `src/host/` 和同一套客户端代码构建。
 
-## 关键路径
-- **工作目录（唯一源码树）**：/Users/dante/Agent_tools/Project_workspace/Prepared_files/Deepseek_pet_for_windows
-- 原 dsh-pet（只读存档）：已随 /Users/dante/Agent_tools 旧目录消失
-- **打包产物目录（用户指定）**：/Users/dante/Agent_tools/Project_workspace/pack_output —— dmg 进 MAC/、Windows zip 进 WIN/
-- **备份目录**：原 /Users/dante/Agent_tools/Agent_Plugin/BackUP 已随旧目录消失，当前无有效全量备份（Project_workspace/Backups 为空壳）
-- GitHub：https://github.com/nanonocturne-altago/DeepSeek-Pet（public，gh CLI 已登录）
+## 从 macOS 构建 Windows 便携版
 
-## 架构
-- Electron 31 + esbuild + 轻量 h() 渲染（src/client/*）
-- electron/main.cjs：窗口（透明置顶、点击穿透、多屏虚拟桌面联合区域）、托盘、IPC
-- electron/server.cjs：本地 HTTP 服务（/dsh-pet-7340/* 路由：动画、音效、余额、设置、SSE）
-- 渲染入口：http://127.0.0.1:<port>/index.html；动画双 video 槽 + 双 img 槽交叉淡入淡出（webm 走视频、GIF/APNG/PNG 走图片，时长解析驱动动画链）
+使用干净的 Git 检出目录，避免把历史产物或个人数据带入包内。已验证的环境使用 Apple 芯片、Node.js 26.8.1 和 pnpm 11.20.0。首次构建需要下载依赖、Electron 和打包工具。项目的 `pnpm-lock.yaml` 固定了 Electron 40.10.6、electron-builder 26.15.3 和 esbuild 0.25.12。
 
-## 数据目录
-- macOS：~/Library/Application Support/DeepSeek.Pet/{anime, sound}（设置/账本/API Key 同目录）
-- Windows：exe 同级 motion/ sound/ data/（绿色便携；只读目录回落 %APPDATA%/DeepSeek.Pet 并弹确认窗）
-- 11 个中文动画分类文件夹：待机/转身/移动/点击/拖曳/余额/小动作/玩耍/吃什么/时节/文字
-- DIY 刷新：fs.watch + SSE 事件驱动（约 1 秒生效）+ 每小时兜底扫描；idle/转身/拖曳 按文件夹实际文件数纯随机
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run typecheck
+sh scripts/build-windows.sh
+```
 
-## 当前状态
-- 版本 v0.2.1；GitHub Release 已发布（mac dmg + win x64/arm64 zip，本地验证后上传）
-- 已修复：多屏拖动、API 弹窗输入、便携 exe 临时目录、托盘图标、菜单外点关闭等
-- 待办：无硬性待办（用户需求驱动）
+`--ignore-scripts` 适用于交叉打包。构建器会获取目标平台的 Electron，无需先启动桌宠。若要在开发机直接运行 Electron，还需安装对应平台的 Electron 运行时。
 
-## 构建与发布流程（血泪教训）
-- 串行重建脚本 /tmp/rebuild-pet.sh：mac dmg → win x64 zip → win arm64 zip → 复制 pack_output → 校验 asar
-- ⚠️ electron-builder 并发写 release/ 会竞态产生含旧代码的 asar → 必须串行 + 构建后 asar extract-file 校验新代码
-- ⚠️ esbuild 产物中中文是 \uXXXX 转义（grep 中文会误判缺失，用 node includes 或搜大写 uXXXX）
-- 环境变量：CSC_NAME="Deepseek Local"、npmmirror 镜像加速
-- 每次修复/发版：更新 update log.md（用户会亲自润色去歧义）→ git push → 重建产物 → 本地验证 → 更新 Release
+脚本依次构建 x64 和 ARM64，调用 macOS 自带的 `ditto` 压缩，只向项目内的 `release/` 写入分发包。两个架构共用该目录，请勿并行执行。原有的 `npm run dist:win` 只构建 x64，并额外复制到项目外的 `../../pack_output/WIN/`。复现下述校验值时请使用上面的 pnpm 安装方式与脚本，其他安装方式可能生成不同的渲染文件。
 
-## 测试方式
-- 纯 node 起 server.cjs 起测试服务器；Playwright（/Users/dante/deepseek-harness 内已装）做真实交互测试
-- 临时测试脚本放 /Users/dante/deepseek-harness/ 下（.xxx-test.mjs），用完即删
-- 测试隔离：DSH_PET_USER_DATA=/tmp/xxx 环境变量隔离用户数据
+| 架构 | 解包目录 | 分发文件 |
+| --- | --- | --- |
+| x64 | `release/win-unpacked/` | `release/DeepSeekPet-0.2.3-win-x64.zip` |
+| ARM64 | `release/win-arm64-unpacked/` | `release/DeepSeekPet-0.2.3-win-arm64.zip` |
 
-## 用户偏好（务必遵守）
-- 无编程基础，先讲原理再动手；UI 调整用精确几何描述并期望截图/实测验证
-- 稳定性优先于极致效果（拒绝跳跃/闪烁）；应用数据要"可见、可清理"，反对写入 C 盘隐藏目录
-- 打包产物先本地验证通过才上传 GitHub；README/鸣谢/版本更新内容由用户自己撰写润色
-- 工作节奏：常在深夜结束工作、留"最后一任务"次日检查
-- 向日葵远程会注入虚拟显示器（多屏联合区域已含主屏锚定逻辑，勿回归）
+## 从 macOS 构建 Apple 芯片版
+
+安装依赖后，在项目根目录运行以下命令。若已运行 Windows 构建脚本，第一步可以省略。
+
+```sh
+pnpm run build:app
+node node_modules/electron-builder/out/cli/cli.js --mac dmg --arm64 --config.mac.identity=- --publish never
+```
+
+生成的 `release/DeepSeekPet-0.2.3-mac-arm64.dmg` 内含使用 ad hoc 签名的应用，未经 Apple 公证。可用 `hdiutil verify` 检查磁盘映像。应用包内 `Contents/Resources/app.asar` 的 SHA-256 与下表中的 Windows 版本相同。
+
+## 校验构建
+
+```sh
+shasum -a 256 release/win*-unpacked/resources/app.asar
+shasum -a 256 release/win*-unpacked/DeepSeekPet.exe
+```
+
+| 0.2.3 运行文件 | 参考 SHA-256 |
+| --- | --- |
+| Windows 两个架构的 `resources/app.asar` | `baefc72ead617d31fbcfb11a433417314b8dfef52b96ff4a7cae782064c4b776` |
+| x64 主程序 | `297b59915871eda31df458710f213dcf6876563081aed319bf8f14d9a08c861c` |
+| ARM64 主程序 | `49a9071ba0b6d7fecc5604deff121a167e09355548b72f70c119fa4f274cf330` |
+
+压缩时间和 macOS 元数据会影响 ZIP 的哈希。比较时请核对解压后的文件。真实 Windows 环境中的托盘、多屏拖动和写入权限需要另行测试。
+
+## 历史版本
+
+同一版本号可能有多次构建。以下提交能重建对应 Windows 包的运行文件。旧版本请在独立目录检出，不要将旧锁文件用于 0.2.3。
+
+| 版本与形式 | 源码提交 | Electron |
+| --- | --- | --- |
+| 0.2.1 早期单文件 EXE | [a899235](https://github.com/nanonocturne-altago/DeepSeek-Pet/commit/a8992358439c0b0d73cf3f381160088d30c70e00) | 31.7.7 |
+| 0.2.1 Release ZIP | [afaf3fd](https://github.com/nanonocturne-altago/DeepSeek-Pet/commit/afaf3fda1a1f21643b58eab7c0a6f9b1245a5e9a) | 31.7.7 |
+| 0.2.2 ZIP | [eab0290](https://github.com/nanonocturne-altago/DeepSeek-Pet/commit/eab02903f55b6fc82547c5378a280b3fbad56782) | 40.10.2 |
+
+0.2.1 的发布包包含标签之后加入的多屏支持。0.2.2 的旧 npm 锁文件中 Electron 的版本号与完整性校验值不匹配。复建旧版时，先用 `npm ci --ignore-scripts` 安装依赖并用 `npm run build:app` 构建渲染文件，随后显式指定对应的 Electron 版本。例如在 0.2.2 对应的提交中构建 x64 目录可执行以下命令。
+
+```sh
+node node_modules/electron-builder/out/cli/cli.js --win dir --x64 --config.electronVersion=40.10.2 --publish never
+```
+
+构建 ARM64 时将 `--x64` 换成 `--arm64`。早期的单文件 EXE 使用 `--win portable`。建议使用新版本的 ZIP 形式，早期自解压版本存在临时目录丢失数据的风险。
+
+## 数据目录和测试
+
+macOS 使用 `~/Library/Application Support/DeepSeek.Pet/`。Windows 在可写的程序目录中使用 `anime/`、`sound/` 和 `data/`，只读时回落到用户数据目录。升级前请先备份自己的数据。不要将个人配置、凭据或账本提交到仓库。
+
+Windows 首次迁移时会尝试把旧的 `motion/` 改名为 `anime/`。0.2.3 按服务商分别维护 11 类动画，原有分类归入 `anime/deepseek/`。Moonshot 国内和国际共用 `anime/kimi/`，自定义服务商使用 `anime/自定义/`。
+
+单独测试本地服务时，可以把 `HOME` 和 `DSH_PET_USER_DATA` 指向空的临时目录后由 Node.js 调用 `require('./electron/server.cjs').startServer()`，防止自动迁移读取实际用户数据。服务默认监听本机回环地址的随机端口。

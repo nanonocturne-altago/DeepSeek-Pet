@@ -1,22 +1,16 @@
 /**
- * 余额查询（host 半侧）：把「当前服务商」映射到对应的余额/用量接口并抓取。
+ * 余额查询（host 半侧）：按「提供方模板」抓取各服务商的余额接口（多服务商支持）。
  *
- * 设计：
- * - 数据源按「服务商 provider id」寻址（来源 = agentDefaultModel.currentSelection().provider）；
- * - 只登记有公开查询接口的服务商；未登记（如 opencode/Zen 暂无官方余额 API）→ 显式
- *   `unsupported`，由上层决定不显示，绝不静默伪造 0 余额；
+ * 设计（移植自插件 A v0.3.0 的 API 模板机制，精简版）：
+ * - 数据源按「提供方 id」寻址（来源 = widget-settings.provider，用户在桌宠菜单「提供」行选择）；
+ * - 有余额接口的厂商按模板抓取（url / json 路径 / 乘数）；无公开余额接口的厂商
+ *   显式返回 total 空串（气泡显示「—」，绝不静默伪造 0 余额）；
  * - key 由调用方经 DSH 官方 credentialRef 解析后注入（不直接读 .credentials.yaml）；
  * - 网络超时 + 重试（实测该环境对境外端点间歇性超时）。
  *
  * 与其他文件的关系：仅被 src/host/index.ts 的 balanceWithUsage() 调用；
  * BalanceResult 是 client/host 同构的 wire 格式（经 /balance 路由 JSON 下发），
  * 改字段时需同步 client 半侧的渲染与类型定义。
- *
- * 已知坑：
- * - opencode/Zen 没有公开余额 API → matchBalanceProvider 返回 undefined 时显式
- *   unsupported，由上层决定不显示余额，绝不能伪造 0；
- * - 余额字段（total/granted/toppedUp）保留接口原样字符串，不做数值化——
- *   显示精度由接口决定，改类型前先确认 client 渲染端。
  */
 
 /** 抓取超时（ms） */
@@ -24,44 +18,95 @@ const FETCH_TIMEOUT_MS = 20_000;
 /** 单次抓取失败后的重试次数（失败间隔 0.8s 线性退避） */
 const RETRIES = 3;
 
-/** 一个 service provider 的余额查询定义 */
-export interface BalanceProvider {
-  /** 可命中的 provider id（agentDefaultModel 报告的 id） */
-  ids: string[];
-  /** 凭证引用名（credentialRef），如 OPENCODE_GO_API_KEY */
-  ref: string;
-  /** 展示类型：余额 vs 用量 */
-  kind: 'opencode' | 'deepseek';
+/** 一个服务商的余额查询模板 */
+export interface ProviderBalanceTemplate {
+  /** 显示名（API 弹窗标题等展示用） */
+  name: string;
+  /** 币种（USD=$、其它=¥，气泡展示用） */
+  currency: string;
+  /** 回落 DSH 凭据存储/环境变量时的凭据名（'' = 无需 key，如本地模型） */
+  keyRef: string;
+  /** 余额接口模板；null = 无公开余额接口（余额「—」） */
+  balance: {
+    url: string;
+    json: { remaining: string; granted?: string; toppedUp?: string; scale?: number };
+    /** 是否使用自定义接口地址（custom 提供方，url 里 {base} 占位替换） */
+    customBase?: boolean;
+  } | null;
 }
 
-/** 已知可查询余额的服务商（只登记有公开 API 的；opencode/Zen 暂无官方余额 API，不在此表） */
-export const BALANCE_PROVIDERS: BalanceProvider[] = [
-  // OpenCode Go：Zen 官方用量接口（/zen/go/v1/usage），返回 rolling/weekly/monthly 三窗口用量百分比
-  { ids: ['opencode-go'], ref: 'OPENCODE_GO_API_KEY', kind: 'opencode' },
-  // DeepSeek 官方：/user/balance，返回账户余额（充值余额与赠送余额分列）
-  { ids: ['deepseek-official'], ref: 'DEEPSEEK_API_KEY', kind: 'deepseek' },
-];
-
-/** provider id → 唯一匹配定义；未匹配返回 undefined（= 不支持查询） */
-export function matchBalanceProvider(provider: string): BalanceProvider | undefined {
-  return BALANCE_PROVIDERS.find((p) => p.ids.includes(provider));
-}
+/**
+ * 提供方余额模板（与独立版 electron/server.cjs 的 PROVIDER_TEMPLATES 同构，新增厂商两端同步改）。
+ * json 路径支持 a.b[0].c 数组下标；scale 为取值后的乘数（如 Novita 美分→元）。
+ */
+export const PROVIDER_TEMPLATES: Record<string, ProviderBalanceTemplate> = {
+  deepseek: {
+    name: 'DeepSeek',
+    currency: 'CNY',
+    keyRef: 'DEEPSEEK_API_KEY',
+    balance: {
+      url: 'https://api.deepseek.com/user/balance',
+      json: {
+        remaining: 'balance_infos[0].total_balance',
+        granted: 'balance_infos[0].granted_balance',
+        toppedUp: 'balance_infos[0].topped_up_balance',
+      },
+    },
+  },
+  openrouter: {
+    name: 'OpenRouter',
+    currency: 'USD',
+    keyRef: 'OPENROUTER_API_KEY',
+    balance: { url: 'https://openrouter.ai/api/v1/credits', json: { remaining: 'data.total_credits' } },
+  },
+  moonshot: {
+    name: 'Kimi / Moonshot',
+    currency: 'CNY',
+    keyRef: 'MOONSHOT_API_KEY',
+    balance: { url: 'https://api.moonshot.cn/v1/users/me/balance', json: { remaining: 'data.available_balance' } },
+  },
+  moonshot_intl: {
+    name: 'Kimi / Moonshot 国际',
+    currency: 'USD',
+    keyRef: 'MOONSHOT_INTL_API_KEY',
+    balance: { url: 'https://api.moonshot.ai/v1/users/me/balance', json: { remaining: 'data.available_balance' } },
+  },
+  stepfun: {
+    name: '阶跃星辰',
+    currency: 'CNY',
+    keyRef: 'STEPFUN_API_KEY',
+    balance: { url: 'https://api.stepfun.com/v1/accounts', json: { remaining: 'balance' } },
+  },
+  novita: {
+    name: 'Novita AI',
+    currency: 'USD',
+    keyRef: 'NOVITA_API_KEY',
+    balance: { url: 'https://api.novita.ai/v3/user/balance', json: { remaining: 'availableBalance', scale: 0.0001 } },
+  },
+  // —— 无公开余额接口的常用厂商：余额「—」，key 仅作保存（无接口可查）——
+  siliconflow: { name: '硅基流动', currency: 'CNY', keyRef: 'SILICONFLOW_API_KEY', balance: null },
+  openai: { name: 'OpenAI', currency: 'USD', keyRef: 'OPENAI_API_KEY', balance: null },
+  anthropic: { name: 'Anthropic Claude', currency: 'USD', keyRef: 'ANTHROPIC_API_KEY', balance: null },
+  gemini: { name: 'Google Gemini', currency: 'USD', keyRef: 'GEMINI_API_KEY', balance: null },
+  grok: { name: 'Grok (xAI)', currency: 'USD', keyRef: 'GROK_API_KEY', balance: null },
+  minimax: { name: 'MiniMax', currency: 'CNY', keyRef: 'MINIMAX_API_KEY', balance: null },
+  qwen: { name: '通义千问', currency: 'CNY', keyRef: 'QWEN_API_KEY', balance: null },
+  // —— 自定义：OpenAI 兼容中转站（OneAPI/New API 经典账单接口）——
+  // 用户自负责任：接口地址与 key 都由弹窗填写（缺 key/查不到账单接口时如实报错，不做兜底）。
+  custom: {
+    name: '自定义',
+    currency: 'CNY',
+    keyRef: 'CUSTOM_API_KEY',
+    balance: {
+      url: '{base}/dashboard/billing/subscription',
+      json: { remaining: 'hard_limit_usd' },
+      customBase: true,
+    },
+  },
+};
 
 /** 重构后的响应（client 端与 host 端同构使用） */
 export type BalanceResult =
-  | {
-      ok: true;
-      provider: string;
-      kind: 'opencode';
-      data: {
-        rolling: number;
-        weekly: number;
-        monthly: number;
-        rollingResetsAt: string;
-        weeklyResetsAt: string;
-        monthlyResetsAt: string;
-      };
-    }
   | {
       ok: true;
       provider: string;
@@ -69,6 +114,26 @@ export type BalanceResult =
       data: { currency: string; total: string; granted: string; toppedUp: string };
     }
   | { ok: false; provider: string; reason: 'unsupported' | 'credential-missing' | 'fetch-error'; message?: string };
+
+/** 按「a.b[0].c」路径从 JSON 对象取值；路径不存在/中途类型不符返回 undefined */
+function pathGet(obj: unknown, pathStr: string): unknown {
+  try {
+    let cur: unknown = obj;
+    for (const p of String(pathStr).split('.')) {
+      const arr = /^(.+)\[(\d+)\]$/.exec(p);
+      if (arr) {
+        const o = (cur as Record<string, unknown>)[arr[1]];
+        cur = Array.isArray(o) ? o[Number(arr[2])] : undefined;
+      } else {
+        cur = (cur as Record<string, unknown>)[p];
+      }
+      if (cur === undefined || cur === null) return undefined;
+    }
+    return cur;
+  } catch {
+    return undefined;
+  }
+}
 
 /** fetch 一次，带超时；失败抛错（调用方决定是否重试） */
 async function fetchOnce(url: string, key: string): Promise<Response> {
@@ -79,9 +144,8 @@ async function fetchOnce(url: string, key: string): Promise<Response> {
 }
 
 /**
- * fetch + 重试：单次失败后固定等待 0.8s 再试（最多 1+RETRIES 次请求，
- * 即首次 + RETRIES 次重试，线性退避）。全部失败抛出最后一次错误，
- * 由 queryBalance 统一转为 { ok:false, reason:'fetch-error' }。
+ * fetch + 重试：单次失败后固定等待 0.8s 再试（最多 1+RETRIES 次请求，线性退避）。
+ * 全部失败抛出最后一次错误，由 queryProviderBalance 统一转为 { ok:false, reason:'fetch-error' }。
  */
 async function fetchWithRetry(url: string, key: string): Promise<Response> {
   let last: unknown;
@@ -96,88 +160,68 @@ async function fetchWithRetry(url: string, key: string): Promise<Response> {
   throw last instanceof Error ? last : new Error(String(last));
 }
 
-/** 数字兜底校验：数值化失败或非有限数 → throw（数据异常显式报错，不静默当 0） */
-function num(value: unknown, what: string): number {
-  const n = Number(value);
-  if (!Number.isFinite(n)) throw new Error('dsh-pet: 余额数据非法字段 ' + what);
-  return n;
-}
-
-/** 字符串兜底校验：非空字符串，否则 throw */
-function str(value: unknown, what: string): string {
-  if (typeof value !== 'string' || value.length === 0) throw new Error('dsh-pet: 余额数据非法字段 ' + what);
-  return value;
-}
-
-/** 抓取 OpenCode Go 用量（/zen/go/v1/usage） */
-async function fetchOpencode(key: string, provider: string): Promise<BalanceResult> {
-  const res = await fetchWithRetry('https://opencode.ai/zen/go/v1/usage', key);
-  if (!res.ok) throw new Error('opencode usage HTTP ' + res.status);
+/**
+ * 按提供方模板抓取余额。
+ * 无余额接口的厂商（balance=null）返回 total 空串（气泡显示「—」，绝不伪造数字）。
+ * @param provider 提供方 id（PROVIDER_TEMPLATES 键）
+ * @param key API key（Authorization 头用）
+ * @param baseUrl 自定义提供方的接口地址（替换 {base} 占位）
+ * @returns { currency, total, granted, toppedUp }；网络失败/响应非法抛错
+ */
+async function fetchProviderBalance(
+  provider: string,
+  key: string,
+  baseUrl: string,
+): Promise<{ currency: string; total: string; granted: string; toppedUp: string }> {
+  const tpl = PROVIDER_TEMPLATES[provider];
+  if (!tpl) throw new Error('dsh-pet: 未知提供方 ' + provider);
+  if (!tpl.balance) return { currency: tpl.currency, total: '', granted: '', toppedUp: '' };
+  const url = tpl.balance.url.replace('{base}', String(baseUrl || '').replace(/\/+$/, ''));
+  const res = await fetchWithRetry(url, key);
+  if (!res.ok) throw new Error('balance HTTP ' + res.status);
   const body: unknown = await res.json();
-  const usage = (body as { usage?: unknown })?.usage;
-  if (!usage || typeof usage !== 'object') throw new Error('dsh-pet: opencode usage 响应缺少 usage');
-  const u = usage as Record<string, { percent?: unknown; resetsAt?: unknown }>;
-  // 官方响应形状：usage.{rolling,weekly,monthly}.{percent,resetsAt}
-  // （percent 为用量百分比，resetsAt 为窗口重置时间）
-  const rolling = u.rolling,
-    weekly = u.weekly,
-    monthly = u.monthly;
-  if (!rolling || !weekly || !monthly) throw new Error('dsh-pet: opencode usage 响应缺少窗口');
+  const scale = typeof tpl.balance.json.scale === 'number' ? tpl.balance.json.scale : 1;
+  const remaining = pathGet(body, tpl.balance.json.remaining);
+  if (remaining === undefined) throw new Error('dsh-pet: 余额响应缺少字段 ' + tpl.balance.json.remaining);
+  const n = Number(remaining) * scale;
+  if (!Number.isFinite(n)) throw new Error('dsh-pet: 余额数据非法字段 ' + tpl.balance.json.remaining);
+  const grantedRaw = tpl.balance.json.granted ? pathGet(body, tpl.balance.json.granted) : undefined;
+  const toppedRaw = tpl.balance.json.toppedUp ? pathGet(body, tpl.balance.json.toppedUp) : undefined;
   return {
-    ok: true,
-    provider,
-    kind: 'opencode',
-    data: {
-      rolling: num(rolling.percent, 'rolling.percent'),
-      weekly: num(weekly.percent, 'weekly.percent'),
-      monthly: num(monthly.percent, 'monthly.percent'),
-      rollingResetsAt: str(rolling.resetsAt, 'rolling.resetsAt'),
-      weeklyResetsAt: str(weekly.resetsAt, 'weekly.resetsAt'),
-      monthlyResetsAt: str(monthly.resetsAt, 'monthly.resetsAt'),
-    },
-  };
-}
-
-/** 抓取 DeepSeek 余额（/user/balance） */
-async function fetchDeepseek(key: string, provider: string): Promise<BalanceResult> {
-  const res = await fetchWithRetry('https://api.deepseek.com/user/balance', key);
-  if (!res.ok) throw new Error('deepseek balance HTTP ' + res.status);
-  const body: unknown = await res.json();
-  const infos = (body as { balance_infos?: unknown })?.balance_infos;
-  if (!Array.isArray(infos) || infos.length === 0) throw new Error('dsh-pet: deepseek balance 响应缺少 balance_infos');
-  // 接口返回 balance_infos 数组（按币种分列），取第一项即主账户余额
-  const first = infos[0] as Record<string, unknown>;
-  return {
-    ok: true,
-    provider,
-    kind: 'deepseek',
-    data: {
-      currency: str(first.currency, 'currency'),
-      total: str(first.total_balance, 'total_balance'),
-      granted: str(first.granted_balance, 'granted_balance'),
-      toppedUp: str(first.topped_up_balance, 'topped_up_balance'),
-    },
+    currency: tpl.currency,
+    total: String(n),
+    granted: grantedRaw === undefined ? '' : String(grantedRaw),
+    toppedUp: toppedRaw === undefined ? '' : String(toppedRaw),
   };
 }
 
 /**
- * 按当前服务商查询余额。
- * @param provider agentDefaultModel.currentSelection().provider
+ * 按提供方查询余额。
+ * @param provider 提供方 id（widget-settings.provider）
  * @param resolveKey 凭证解析：ref 名 → key（由调用方注入 ctx.credentials.resolve）
+ * @param baseUrl 自定义提供方的接口地址（customBaseUrl，非 custom 时忽略）
  * @returns 结构化结果：成功 / 不支持 / 缺凭证 / 抓取失败（失败带 message，绝不返回伪造数字）
  */
-export async function queryBalance(
+export async function queryProviderBalance(
   provider: string,
   resolveKey: (ref: string) => Promise<string | undefined>,
+  baseUrl: string,
 ): Promise<BalanceResult> {
-  const match = matchBalanceProvider(provider);
-  if (!match) return { ok: false, provider, reason: 'unsupported' };
+  const tpl = PROVIDER_TEMPLATES[provider];
+  if (!tpl) return { ok: false, provider, reason: 'unsupported' };
 
-  const rc = await resolveKey(match.ref);
-  if (!rc) return { ok: false, provider, reason: 'credential-missing', message: '缺少凭证 ' + match.ref };
+  let key: string | undefined;
+  // 有余额接口的厂商统一要求 key（自定义同样——用户自负责任）；无接口厂商无需 key，余额恒「—」
+  if (tpl.balance && tpl.keyRef) {
+    key = await resolveKey(tpl.keyRef);
+    if (!key) return { ok: false, provider, reason: 'credential-missing', message: '缺少凭证 ' + tpl.keyRef };
+  } else {
+    key = ''; // 无需 key 的提供方
+  }
 
   try {
-    return match.kind === 'opencode' ? await fetchOpencode(rc, provider) : await fetchDeepseek(rc, provider);
+    const data = await fetchProviderBalance(provider, key, baseUrl);
+    return { ok: true, provider, kind: 'deepseek', data };
   } catch (e) {
     return { ok: false, provider, reason: 'fetch-error', message: e instanceof Error ? e.message : String(e) };
   }

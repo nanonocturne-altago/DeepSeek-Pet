@@ -167,14 +167,25 @@ function parseJsonc(text) {
 const ANIME_DIR = (() => {
   if (isPackagedApp && process.platform === 'darwin') return path.join(appUserDataDir(), 'anime');
   if (isPackagedApp && process.platform === 'win32') {
-    const candidate = path.join(PORTABLE_DIR, 'motion');
+    // v0.2.x 之前 Windows 便携版目录叫 motion/，现统一为 anime/（与 macOS 一致）：旧名存在且新名不存在 → 整体改名
+    const renameLegacy = (dir) => {
+      const legacy = path.join(dir, 'motion');
+      const current = path.join(dir, 'anime');
+      try {
+        if (fs.existsSync(legacy) && !fs.existsSync(current)) fs.renameSync(legacy, current);
+      } catch {
+        /* 改名失败（如占用）：继续用当前名，不影响启动 */
+      }
+      return current;
+    };
+    const candidate = renameLegacy(PORTABLE_DIR);
     try {
       // exe 目录只读时回落用户数据目录（与 sound 目录策略一致）
       fs.mkdirSync(candidate, { recursive: true });
       fs.accessSync(candidate, fs.constants.W_OK);
       return candidate;
     } catch {
-      return path.join(appUserDataDir(), 'motion');
+      return renameLegacy(appUserDataDir());
     }
   }
   return path.join(USER_DATA, 'anime');
@@ -196,7 +207,10 @@ function buildAnimeFolderMap() {
     put(an.drag, '拖曳');
     put(an.clicks, '点击');
     put(an.events && an.events.balance, '余额');
-    put((an.moves && an.moves.actions || []).map((a) => a.name), '移动');
+    put(
+      ((an.moves && an.moves.actions) || []).map((a) => a.name),
+      '移动',
+    );
     for (const cat of an.categories || []) put(cat.actions, String(cat.id));
   } catch (e) {
     console.error('[server] 动画分类映射构建失败（回退全部指向 webm 根）', e);
@@ -204,11 +218,93 @@ function buildAnimeFolderMap() {
   return map;
 }
 
+/** 提供商 id → 动画子文件夹名（kimi 国内外统一；custom 用中文名；模板外 id 直接用自身，
+ *  provider 字段已按 ^[a-z0-9_-]{1,32}$ 校验，文件夹名安全） */
+const PROVIDER_FOLDER_NAMES = {
+  deepseek: 'deepseek',
+  moonshot: 'kimi',
+  moonshot_intl: 'kimi',
+  custom: '自定义',
+};
+function providerFolderName(provider) {
+  const p = typeof provider === 'string' && provider ? provider : 'deepseek';
+  return PROVIDER_FOLDER_NAMES[p] || p;
+}
+
+/** 当前提供商的动画根目录（懒初始化：readWidgetSettings 定义于后文，首访时读取；
+ *  provider 切换由 PUT /widget-settings 更新） */
+let currentAnimeProvider = null;
+function animeRoot() {
+  if (currentAnimeProvider === null) {
+    try {
+      currentAnimeProvider = readWidgetSettings().provider || 'deepseek';
+    } catch {
+      currentAnimeProvider = 'deepseek';
+    }
+  }
+  return path.join(ANIME_DIR, providerFolderName(currentAnimeProvider));
+}
+
+/** 建立提供商动画骨架：提供商根目录 + 全部 11 个分类文件夹（空目录；
+ *  素材由自定义者放入；文件夹缺文件时回落包内动画，宠物不会空播） */
+function ensureProviderSkeleton(root) {
+  try {
+    fs.mkdirSync(root, { recursive: true });
+    for (const folder of ASSET_ANIME_FOLDERS) fs.mkdirSync(path.join(root, folder), { recursive: true });
+  } catch (e) {
+    console.error('[server] 提供商动画骨架创建失败', e);
+  }
+}
+
+/** 旧平铺布局 → deepseek/ 子目录迁移（启动时执行；非破坏：目标已存在则文件级合并，同名不覆盖） */
+function migrateToProviderLayout() {
+  // 旧版英文分类名与现中文分类名都视为「旧平铺布局」的标记
+  const legacyNames = [...new Set(ANIME_FOLDER_MAP.values()), 'idle', 'turn', 'drag', 'clicks', 'balance', 'moves'];
+  try {
+    if (!fs.existsSync(ANIME_DIR)) return;
+    const entries = fs.readdirSync(ANIME_DIR, { withFileTypes: true });
+    const topCats = entries.filter((e) => e.isDirectory() && legacyNames.includes(e.name));
+    if (topCats.length === 0) return; // 根目录无分类文件夹（新布局/新用户）→ 无需迁移
+    const root = path.join(ANIME_DIR, providerFolderName('deepseek'));
+    fs.mkdirSync(root, { recursive: true });
+    for (const e of topCats) {
+      const from = path.join(ANIME_DIR, e.name);
+      const to = path.join(root, e.name);
+      try {
+        if (!fs.existsSync(to)) {
+          fs.renameSync(from, to);
+          continue;
+        }
+        // 目标分类已存在：文件级合并（只移目标没有的文件，不覆盖用户 DIY）
+        for (const f of fs.readdirSync(from)) {
+          const fp = path.join(from, f);
+          const tp = path.join(to, f);
+          try {
+            if (fs.statSync(fp).isFile() && !fs.existsSync(tp)) fs.renameSync(fp, tp);
+          } catch {
+            /* 单个文件移动失败跳过 */
+          }
+        }
+        try {
+          if (fs.readdirSync(from).length === 0) fs.rmdirSync(from); // 合并完删空壳
+        } catch {
+          /* 目录非空（移动失败残留）：保留 */
+        }
+      } catch (e2) {
+        console.error('[server] 动画目录迁入 deepseek 失败', e.name, e2);
+      }
+    }
+  } catch (e) {
+    console.error('[server] 提供商布局迁移失败', e);
+  }
+}
+
 /** 在用户动画目录的所有类别文件夹中定位文件（DIY 自定义名不在配置映射内时使用；目录小、线性扫描足够快） */
 function findAnimeFile(name) {
   try {
-    for (const folder of fs.readdirSync(ANIME_DIR)) {
-      const p = path.join(ANIME_DIR, folder, name);
+    const root = animeRoot();
+    for (const folder of fs.readdirSync(root)) {
+      const p = path.join(root, folder, name);
       if (fs.existsSync(p)) return p;
     }
   } catch {
@@ -231,21 +327,27 @@ const ANIME_FOLDER_RENAME = [
   ['moves', '移动'],
 ];
 function migrateAnimeFolders() {
-  for (const [oldName, newName] of ANIME_FOLDER_RENAME) {
-    const oldPath = path.join(ANIME_DIR, oldName);
-    const newPath = path.join(ANIME_DIR, newName);
-    try {
-      if (fs.existsSync(oldPath) && !fs.existsSync(newPath)) fs.renameSync(oldPath, newPath);
-    } catch (e) {
-      console.error('[server] 动画目录迁移失败', oldName, '→', newName, e);
+  // 旧英文分类名只会来自「旧平铺布局迁移」——在 deepseek 根与当前提供商根内执行（重名去重后最多两轮）
+  const roots = [...new Set([path.join(ANIME_DIR, providerFolderName('deepseek')), animeRoot()])];
+  for (const root of roots) {
+    for (const [oldName, newName] of ANIME_FOLDER_RENAME) {
+      const oldPath = path.join(root, oldName);
+      const newPath = path.join(root, newName);
+      try {
+        if (fs.existsSync(oldPath) && !fs.existsSync(newPath)) fs.renameSync(oldPath, newPath);
+      } catch (e) {
+        console.error('[server] 动画目录迁移失败', oldName, '→', newName, e);
+      }
     }
   }
 }
 
 function seedAnimeDirs() {
+  // 包内素材 = DeepSeek娘，只播种到 deepseek 提供商根（其余提供商由用户自行放素材）
+  const root = path.join(ANIME_DIR, providerFolderName('deepseek'));
   try {
     for (const [name, folder] of ANIME_FOLDER_MAP) {
-      const dest = path.join(ANIME_DIR, folder, name + '.webm');
+      const dest = path.join(root, folder, name + '.webm');
       if (fs.existsSync(dest)) continue;
       const src = path.join(ASSET_DIR, 'webm', name + '.webm');
       if (!fs.existsSync(src)) continue;
@@ -293,10 +395,99 @@ const LEGACY_SOUND_DIR = path.join(USER_DATA, 'sound');
 /** DSH 官方凭据存储（与插件版共用，仅读取） */
 const DSH_CREDENTIALS_PATH = path.join(os.homedir(), '.dsh', '.credentials.yaml');
 
-/** 挂件设置默认值（与插件版 host 一致） */
-const DEFAULT_WIDGET_SETTINGS = { sound: true, vol: 0.9, soundSet: 'duck', usageMode: 'ledger', scale: 1, intervalSec: 0 };
+/** 挂件设置默认值（与插件版 host 一致；bubbleOn/peakMode/alertXxx/budgetXxx 移植自插件 A v0.3.0） */
+const DEFAULT_WIDGET_SETTINGS = {
+  sound: true,
+  vol: 0.9,
+  soundSet: 'duck',
+  usageMode: 'ledger',
+  scale: 1,
+  intervalSec: 0,
+  bubbleOn: true,
+  peakMode: 'mini',
+  alertOn: false,
+  alertThreshold: 10,
+  budgetOn: false,
+  budgetLimit: 5,
+  provider: 'deepseek',
+  customBaseUrl: '',
+};
+/** 峰谷样式白名单（非法值回落 mini，与 client 端一致） */
+const PEAK_MODES = ['default', 'liangwen', 'qiangqiang', 'count', 'mini'];
 /** 旧音效组名 → 新命名规则（<名称>1/2.mp3）的迁移映射（与插件版一致） */
 const LEGACY_SOUND_MAP = { duck: '小黄鸭', fx1: '音效' };
+
+/**
+ * 提供方余额模板（多服务商支持，移植自插件 A v0.3.0 API_TEMPLATES 精简版）。
+ * balance = null 表示该厂商无公开余额接口（气泡显示「—」，今日已用无法记账）；
+ * json 路径支持 a.b[0].c 数组下标；scale 为取值后的乘数（如 Novita 美分→元）；
+ * keyRef = 回落 DSH 凭据存储/环境变量时的凭据名（'' = 无需 key，如本地模型）。
+ */
+const PROVIDER_TEMPLATES = {
+  deepseek: {
+    name: 'DeepSeek',
+    currency: 'CNY',
+    keyRef: 'DEEPSEEK_API_KEY',
+    balance: {
+      url: 'https://api.deepseek.com/user/balance',
+      json: {
+        remaining: 'balance_infos[0].total_balance',
+        granted: 'balance_infos[0].granted_balance',
+        toppedUp: 'balance_infos[0].topped_up_balance',
+      },
+    },
+  },
+  openrouter: {
+    name: 'OpenRouter',
+    currency: 'USD',
+    keyRef: 'OPENROUTER_API_KEY',
+    balance: { url: 'https://openrouter.ai/api/v1/credits', json: { remaining: 'data.total_credits' } },
+  },
+  moonshot: {
+    name: 'Kimi / Moonshot',
+    currency: 'CNY',
+    keyRef: 'MOONSHOT_API_KEY',
+    balance: { url: 'https://api.moonshot.cn/v1/users/me/balance', json: { remaining: 'data.available_balance' } },
+  },
+  moonshot_intl: {
+    name: 'Kimi / Moonshot 国际',
+    currency: 'USD',
+    keyRef: 'MOONSHOT_INTL_API_KEY',
+    balance: { url: 'https://api.moonshot.ai/v1/users/me/balance', json: { remaining: 'data.available_balance' } },
+  },
+  stepfun: {
+    name: '阶跃星辰',
+    currency: 'CNY',
+    keyRef: 'STEPFUN_API_KEY',
+    balance: { url: 'https://api.stepfun.com/v1/accounts', json: { remaining: 'balance' } },
+  },
+  novita: {
+    name: 'Novita AI',
+    currency: 'USD',
+    keyRef: 'NOVITA_API_KEY',
+    balance: { url: 'https://api.novita.ai/v3/user/balance', json: { remaining: 'availableBalance', scale: 0.0001 } },
+  },
+  // —— 无公开余额接口的常用厂商：余额「—」，key 仅作保存（无接口可查）——
+  siliconflow: { name: '硅基流动', currency: 'CNY', keyRef: 'SILICONFLOW_API_KEY', balance: null },
+  openai: { name: 'OpenAI', currency: 'USD', keyRef: 'OPENAI_API_KEY', balance: null },
+  anthropic: { name: 'Anthropic Claude', currency: 'USD', keyRef: 'ANTHROPIC_API_KEY', balance: null },
+  gemini: { name: 'Google Gemini', currency: 'USD', keyRef: 'GEMINI_API_KEY', balance: null },
+  grok: { name: 'Grok (xAI)', currency: 'USD', keyRef: 'GROK_API_KEY', balance: null },
+  minimax: { name: 'MiniMax', currency: 'CNY', keyRef: 'MINIMAX_API_KEY', balance: null },
+  qwen: { name: '通义千问', currency: 'CNY', keyRef: 'QWEN_API_KEY', balance: null },
+  // —— 自定义：OpenAI 兼容中转站（OneAPI/New API 经典账单接口）——
+  // 用户自负责任：接口地址与 key 都由弹窗填写（缺 key/查不到账单接口时如实报错，不做兜底）。
+  custom: {
+    name: '自定义',
+    currency: 'CNY',
+    keyRef: 'CUSTOM_API_KEY',
+    balance: {
+      url: '{base}/dashboard/billing/subscription',
+      json: { remaining: 'hard_limit_usd' },
+      customBase: true,
+    },
+  },
+};
 
 // ==================== 工具函数 ====================
 
@@ -330,6 +521,18 @@ function readWidgetSettings() {
   if (isFinite(scale)) out.scale = Math.min(2.5, Math.max(0.6, scale));
   const interval = Number(raw.intervalSec);
   if (isFinite(interval)) out.intervalSec = Math.min(90, Math.max(0, interval));
+  if (typeof raw.bubbleOn === 'boolean') out.bubbleOn = raw.bubbleOn;
+  if (typeof raw.peakMode === 'string' && PEAK_MODES.includes(raw.peakMode)) out.peakMode = raw.peakMode;
+  if (typeof raw.alertOn === 'boolean') out.alertOn = raw.alertOn;
+  const alertThreshold = Number(raw.alertThreshold);
+  if (isFinite(alertThreshold))
+    out.alertThreshold = Math.min(100000, Math.max(0.1, Math.round(alertThreshold * 10) / 10));
+  if (typeof raw.budgetOn === 'boolean') out.budgetOn = raw.budgetOn;
+  const budgetLimit = Number(raw.budgetLimit);
+  if (isFinite(budgetLimit)) out.budgetLimit = Math.min(100000, Math.max(0.1, Math.round(budgetLimit * 10) / 10));
+  if (typeof raw.provider === 'string' && /^[a-z0-9_-]{1,32}$/.test(raw.provider)) out.provider = raw.provider;
+  if (typeof raw.customBaseUrl === 'string' && raw.customBaseUrl.length <= 256)
+    out.customBaseUrl = raw.customBaseUrl.trim();
   return out;
 }
 
@@ -345,19 +548,53 @@ function writeWidgetSettings(patch) {
   if (isFinite(scale)) merged.scale = Math.min(2.5, Math.max(0.6, scale));
   const interval = Number(patch.intervalSec);
   if (isFinite(interval)) merged.intervalSec = Math.min(90, Math.max(0, interval));
+  if (typeof patch.bubbleOn === 'boolean') merged.bubbleOn = patch.bubbleOn;
+  if (typeof patch.peakMode === 'string' && PEAK_MODES.includes(patch.peakMode)) merged.peakMode = patch.peakMode;
+  if (typeof patch.alertOn === 'boolean') merged.alertOn = patch.alertOn;
+  const alertThreshold = Number(patch.alertThreshold);
+  if (isFinite(alertThreshold))
+    merged.alertThreshold = Math.min(100000, Math.max(0.1, Math.round(alertThreshold * 10) / 10));
+  if (typeof patch.budgetOn === 'boolean') merged.budgetOn = patch.budgetOn;
+  const budgetLimit = Number(patch.budgetLimit);
+  if (isFinite(budgetLimit)) merged.budgetLimit = Math.min(100000, Math.max(0.1, Math.round(budgetLimit * 10) / 10));
+  if (typeof patch.provider === 'string' && /^[a-z0-9_-]{1,32}$/.test(patch.provider)) merged.provider = patch.provider;
+  if (typeof patch.customBaseUrl === 'string' && patch.customBaseUrl.length <= 256)
+    merged.customBaseUrl = patch.customBaseUrl.trim();
   fs.mkdirSync(USER_DATA, { recursive: true });
   fs.writeFileSync(WIDGET_SETTINGS_PATH, JSON.stringify(merged, null, 2), 'utf8');
   return merged;
 }
 
-/** 读取插件本地 API key（API 弹窗保存）；不存在/损坏 → null */
-function readApiKey() {
+/**
+ * 读取全部提供方 key 表（api-key.json 多服务商格式 { keys: { <provider>: key } }）。
+ * 旧格式 { key }（单 DeepSeek）读取时兼容迁移为 keys.deepseek（不写盘，首次保存时落新格式）。
+ */
+function readApiKeyMap() {
   try {
     const parsed = JSON.parse(fs.readFileSync(API_KEY_PATH, 'utf8'));
-    return typeof parsed.key === 'string' && parsed.key.length > 0 ? parsed.key : null;
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.keys && typeof parsed.keys === 'object') return parsed.keys;
+      if (typeof parsed.key === 'string' && parsed.key.length > 0) return { deepseek: parsed.key };
+    }
   } catch {
-    return null;
+    /* 不存在/损坏 → 空表 */
   }
+  return {};
+}
+
+/** 读取某个提供方的本地 key；不存在/为空 → null */
+function readApiKey(provider) {
+  const map = readApiKeyMap();
+  const k = map[provider || 'deepseek'];
+  return typeof k === 'string' && k.length > 0 ? k : null;
+}
+
+/** 写入某个提供方的 key（多服务商格式落盘，0600） */
+function writeApiKey(provider, key) {
+  const map = readApiKeyMap();
+  map[provider] = key;
+  fs.mkdirSync(USER_DATA, { recursive: true });
+  fs.writeFileSync(API_KEY_PATH, JSON.stringify({ keys: map }), { mode: 0o600 });
 }
 
 /** 从 DSH 官方凭据存储读一个凭据（极简 YAML 正则解析；只读不写、不打印值） */
@@ -375,11 +612,16 @@ function readCredential(name) {
   return process.env[name] || undefined;
 }
 
-/** 解析 DEEPSEEK_API_KEY：插件本地 key 优先，其次 DSH 凭据存储，最后环境变量 */
-function resolveApiKey() {
-  const local = readApiKey();
+/**
+ * 解析某提供方的 key：插件本地 api-key.json（按提供方）优先，
+ * 其次回落该厂商在 DSH 凭据存储/环境变量的凭据（keyRef），最后 undefined。
+ */
+function resolveApiKey(provider) {
+  const local = readApiKey(provider);
   if (local) return local;
-  return readCredential('DEEPSEEK_API_KEY');
+  const tpl = PROVIDER_TEMPLATES[provider];
+  if (tpl && tpl.keyRef) return readCredential(tpl.keyRef);
+  return undefined;
 }
 
 // ==================== 记账 / 峰谷计价（忠实移植自插件版 src/host/usage.ts） ====================
@@ -413,28 +655,45 @@ function writeLedger(led) {
 
 /**
  * 记账模式：余额下降差值累计当天用量（充值不扣减；跨天归档最近 30 天）。
+ * @param {number} currentBalance 本次观测到的余额（元）
+ * @param {string} [provider] 本次观测使用的提供方 id（用量记录悬停提示用）
  * @returns 当天累计用量（元）
  */
-function recordLedgerUsage(currentBalance) {
+function recordLedgerUsage(currentBalance, provider) {
   const t = todayKey();
   const led = readLedger();
+  const noteProvider = (list, p) => {
+    const arr = Array.isArray(list) ? list : [];
+    if (p && arr.indexOf(p) === -1) arr.push(p);
+    return arr;
+  };
   if (led.date !== t) {
+    // 跨天：旧账当天用量与提供方一并归档，再重置
     if (led.date && typeof led.todayUsage === 'number') {
       led.history = led.history || {};
       led.history[led.date] = led.todayUsage;
+      led.historyProviders = led.historyProviders || {};
+      led.historyProviders[led.date] = Array.isArray(led.todayProviders) ? led.todayProviders.slice() : [];
     }
     led.date = t;
     led.lastBalance = currentBalance;
     led.todayUsage = 0;
+    led.todayProviders = [];
   } else {
     const prev = typeof led.lastBalance === 'number' ? led.lastBalance : currentBalance;
-    if (currentBalance < prev) led.todayUsage = (typeof led.todayUsage === 'number' ? led.todayUsage : 0) + (prev - currentBalance);
+    if (currentBalance < prev)
+      led.todayUsage = (typeof led.todayUsage === 'number' ? led.todayUsage : 0) + (prev - currentBalance);
     led.lastBalance = currentBalance;
   }
+  // 本次观测的提供方记入当天列表（余额上升也记录：换厂商重查也算用过）
+  led.todayProviders = noteProvider(led.todayProviders, provider);
   const keys = Object.keys(led.history || {}).sort();
   while (keys.length > 30) {
     const k = keys.shift();
-    if (k !== undefined) delete led.history[k];
+    if (k !== undefined) {
+      delete led.history[k];
+      if (led.historyProviders) delete led.historyProviders[k];
+    }
   }
   writeLedger(led);
   return typeof led.todayUsage === 'number' ? led.todayUsage : 0;
@@ -465,7 +724,8 @@ async function fetchTokenUsage(token) {
     const tz = -now.getTimezoneOffset() * 60;
     const start = Math.floor(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000);
     const end = start + 86400;
-    const url = 'https://platform.deepseek.com/api/v0/usage/by_api_key/amount?start=' + start + '&end=' + end + '&tz=' + tz;
+    const url =
+      'https://platform.deepseek.com/api/v0/usage/by_api_key/amount?start=' + start + '&end=' + end + '&tz=' + tz;
     const res = await fetch(url, {
       headers: { Authorization: 'Bearer ' + token },
       signal: AbortSignal.timeout(15000),
@@ -493,7 +753,8 @@ async function fetchTokenUsage(token) {
         found = true;
         tokens += hit + miss + out;
         const pi = isPeakTime(b.time) ? 1 : 0;
-        cost += (hit / 1e6) * BASE_PRICE.hit[pi] + (miss / 1e6) * BASE_PRICE.miss[pi] + (out / 1e6) * BASE_PRICE.out[pi];
+        cost +=
+          (hit / 1e6) * BASE_PRICE.hit[pi] + (miss / 1e6) * BASE_PRICE.miss[pi] + (out / 1e6) * BASE_PRICE.out[pi];
       }
     }
     return found ? { amount: cost, tokens } : null;
@@ -502,27 +763,63 @@ async function fetchTokenUsage(token) {
   }
 }
 
-// ==================== 余额查询（deepseek 官方 /user/balance） ====================
+// ==================== 余额查询（多服务商：按提供方模板抓取） ====================
 
-/** 抓取一次（20s 超时 + 3 次重试、0.8s 线性退避；与插件版一致） */
-async function fetchDeepseekBalance(key) {
+/** 按「a.b[0].c」路径从 JSON 对象取值；路径不存在/中途类型不符返回 undefined */
+function pathGet(obj, pathStr) {
+  try {
+    let cur = obj;
+    const parts = String(pathStr).split('.');
+    for (const p of parts) {
+      const arr = /^(.+)\[(\d+)\]$/.exec(p);
+      if (arr) {
+        cur = cur[arr[1]];
+        cur = Array.isArray(cur) ? cur[Number(arr[2])] : undefined;
+      } else {
+        cur = cur[p];
+      }
+      if (cur === undefined || cur === null) return undefined;
+    }
+    return cur;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 按提供方模板抓取余额（移植自插件 A v0.3.0 的模板机制）。
+ * 无余额接口的厂商（balance=null）返回 total 为空串（气泡显示「—」，绝不伪造数字）。
+ * @param provider 提供方 id（PROVIDER_TEMPLATES 键）
+ * @param key API key（Authorization 头用；模板 auth 支持 {key} 占位）
+ * @param baseUrl 自定义提供方的接口地址（customBaseUrl，替换 {base} 占位）
+ * @returns { currency, total, granted, toppedUp }；网络失败/响应非法抛错
+ */
+async function fetchProviderBalance(provider, key, baseUrl) {
+  const tpl = PROVIDER_TEMPLATES[provider];
+  if (!tpl) throw new Error('dsh-pet: 未知提供方 ' + provider);
+  if (!tpl.balance) return { currency: tpl.currency, total: '', granted: '', toppedUp: '' };
+  const url = tpl.balance.url.replace('{base}', String(baseUrl || '').replace(/\/+$/, ''));
   let last;
   for (let i = 0; i <= 3; i++) {
     try {
-      const res = await fetch('https://api.deepseek.com/user/balance', {
+      const res = await fetch(url, {
         headers: { Authorization: 'Bearer ' + key, 'User-Agent': 'dsh-pet-balance' },
         signal: AbortSignal.timeout(20000),
       });
-      if (!res.ok) throw new Error('deepseek balance HTTP ' + res.status);
+      if (!res.ok) throw new Error('balance HTTP ' + res.status);
       const body = await res.json();
-      const infos = body && body.balance_infos;
-      if (!Array.isArray(infos) || infos.length === 0) throw new Error('dsh-pet: deepseek balance 响应缺少 balance_infos');
-      const first = infos[0];
+      const scale = typeof tpl.balance.json.scale === 'number' ? tpl.balance.json.scale : 1;
+      const remaining = pathGet(body, tpl.balance.json.remaining);
+      if (remaining === undefined) throw new Error('dsh-pet: 余额响应缺少字段 ' + tpl.balance.json.remaining);
+      const n = Number(remaining) * scale;
+      if (!isFinite(n)) throw new Error('dsh-pet: 余额数据非法字段 ' + tpl.balance.json.remaining);
+      const grantedRaw = tpl.balance.json.granted ? pathGet(body, tpl.balance.json.granted) : undefined;
+      const toppedRaw = tpl.balance.json.toppedUp ? pathGet(body, tpl.balance.json.toppedUp) : undefined;
       return {
-        currency: String(first.currency),
-        total: String(first.total_balance),
-        granted: String(first.granted_balance),
-        toppedUp: String(first.topped_up_balance),
+        currency: tpl.currency,
+        total: String(n),
+        granted: grantedRaw === undefined ? '' : String(grantedRaw),
+        toppedUp: toppedRaw === undefined ? '' : String(toppedRaw),
       };
     } catch (e) {
       last = e;
@@ -533,20 +830,32 @@ async function fetchDeepseekBalance(key) {
 }
 
 /**
- * /balance 主逻辑：查询余额 + 计算今日已用。
+ * /balance 主逻辑：按当前提供方查询余额 + 计算今日已用 + 预警/预算判定。
  * 响应形状与插件版 wire 格式完全一致（client/balance.ts 零改动解析）。
  */
 async function balanceWithUsage() {
-  const key = resolveApiKey();
-  if (!key) return { ok: false, provider: 'deepseek-official', kind: 'deepseek', reason: 'credential-missing', message: '缺少凭证 DEEPSEEK_API_KEY' };
+  const settings = readWidgetSettings();
+  const provider = PROVIDER_TEMPLATES[settings.provider] ? settings.provider : 'deepseek';
+  const tpl = PROVIDER_TEMPLATES[provider];
+  const key = resolveApiKey(provider);
+  // 有余额接口的厂商统一要求 key（自定义同样——用户自负责任）；无接口厂商无需 key，余额恒「—」
+  if (tpl.balance && !key)
+    return {
+      ok: false,
+      provider,
+      kind: 'deepseek',
+      reason: 'credential-missing',
+      message: '缺少凭证 ' + (tpl.keyRef || provider),
+    };
   try {
-    const data = await fetchDeepseekBalance(key);
-    const settings = readWidgetSettings();
-    const total = Number(data.total);
-    const ledgerUsage = isFinite(total) ? recordLedgerUsage(total) : 0;
+    const data = await fetchProviderBalance(provider, key, settings.customBaseUrl);
+    // total 空串 = 无余额接口：不记账、不判定预警（绝不把空值当 0 污染账本）
+    const total = data.total !== '' && data.total != null ? Number(data.total) : NaN;
+    const ledgerUsage = isFinite(total) ? recordLedgerUsage(total, provider) : 0;
     let mode = settings.usageMode;
-    let todayUsage = ledgerUsage;
-    if (settings.usageMode === 'token') {
+    let todayUsage = isFinite(total) ? ledgerUsage : null;
+    // 实时令牌模式仅 DeepSeek 平台接口适用（其它厂商无平台令牌概念 → 回落记账）
+    if (settings.usageMode === 'token' && provider === 'deepseek' && isFinite(total)) {
       const token = readCredential('DEEPSEEK_PLATFORM_TOKEN');
       if (token) {
         const u = await fetchTokenUsage(token.replace(/^Bearer\s+/i, ''));
@@ -555,16 +864,35 @@ async function balanceWithUsage() {
       } else {
         mode = 'ledger';
       }
+    } else if (settings.usageMode === 'token') {
+      mode = 'ledger';
     }
-    return { ok: true, provider: 'deepseek-official', kind: 'deepseek', data, usage: { mode, todayUsage } };
+    // 预警/预算判定：金额合法才判定，绝不触发假提醒
+    const alerts = {};
+    if (settings.alertOn && isFinite(total) && total < settings.alertThreshold) {
+      alerts.alert = { on: true, threshold: settings.alertThreshold, balance: Math.round(total * 100) / 100 };
+    }
+    if (settings.budgetOn && isFinite(todayUsage) && todayUsage > settings.budgetLimit) {
+      alerts.budget = { on: true, limit: settings.budgetLimit, todayUsage: Math.round(todayUsage * 100) / 100 };
+    }
+    const out = { ok: true, provider, kind: 'deepseek', data, usage: { mode, todayUsage } };
+    if (alerts.alert || alerts.budget) out.alerts = alerts;
+    return out;
   } catch (e) {
-    return { ok: false, provider: 'deepseek-official', kind: 'deepseek', reason: 'fetch-error', message: e instanceof Error ? e.message : String(e) };
+    return {
+      ok: false,
+      provider,
+      kind: 'deepseek',
+      reason: 'fetch-error',
+      message: e instanceof Error ? e.message : String(e),
+    };
   }
 }
 
 // ==================== 音效目录 ====================
 
-/** 扫描用户音效目录：返回「1/2 成对齐全」的音效组列表（名称即显示名） */
+/** 扫描用户音效目录：返回「1 号音存在的音效组」列表（名称即显示名）。
+ * 成对组（1/2 齐全）= 按压 + 松手；单段组（只有 1.mp3）= 按压响一声、松手静音（移植自插件 A v0.3.0）。 */
 function scanSoundSets() {
   let files = [];
   try {
@@ -580,7 +908,10 @@ function scanSoundSets() {
   const sets = [];
   for (const name of found) {
     if (!isValidSoundName(name)) continue;
-    if (files.includes(name + '1.mp3') && files.includes(name + '2.mp3')) sets.push({ id: name, label: name });
+    const hasPress = files.includes(name + '1.mp3');
+    const hasRelease = files.includes(name + '2.mp3');
+    if (!hasPress) continue; // 按压是主音：只有 2.mp3 的组不收录
+    sets.push({ id: name, label: name + (hasRelease ? '' : '(单段)'), single: !hasRelease });
   }
   sets.sort((a, b) => a.id.localeCompare(b.id, 'zh'));
   return sets;
@@ -613,6 +944,9 @@ function seedBuiltinSounds() {
     const pairs = [
       ['小黄鸭', ['小黄鸭1.mp3', '小黄鸭2.mp3']],
       ['音效', ['音效1.mp3', '音效2.mp3']],
+      // 单段音效组（移植自插件 A v0.3.0 任务结束音）：按压响一声、松手静音
+      ['经验球', ['经验球1.mp3']],
+      ['任务结束', ['任务结束1.mp3']],
     ];
     for (const [, files] of pairs) {
       for (const f of files) {
@@ -636,6 +970,117 @@ function openSoundDir() {
     if (!cmd) return resolve({ ok: false, error: 'unsupported platform' });
     execFile(cmd, [SOUND_DIR], () => resolve({ ok: true }));
   });
+}
+
+// ==================== 用量记录 / 资源管理（移植自插件 A v0.3.0） ====================
+
+/** 资源管理可操作的文件扩展名（动画：动图/视频；音效：mp3） */
+const ASSET_ANIME_EXTS = ['.webm', '.mov', '.gif', '.png', '.apng'];
+/** 动画分类文件夹白名单（= ANIME_FOLDER_MAP 的全部值，防路径穿越） */
+const ASSET_ANIME_FOLDERS = [...new Set(ANIME_FOLDER_MAP.values())];
+
+/** 文件名合法性（资源管理删除用）：拒绝路径分隔符/Windows 保留符/控制字符 */
+function isValidAssetName(name) {
+  // eslint-disable-next-line no-control-regex
+  return name.length > 0 && name.length <= 128 && !/[\\/:*?"<>|\u0000-\u001f]/.test(name);
+}
+
+/**
+ * 用量记录汇总（GET /usage-records 数据源）：
+ * 读记账账本 → 今日 + 近 30 天 history（倒序）+ 峰值日。账本缺失/损坏 → 全零（不抛错）。
+ */
+function usageRecordsPayload() {
+  let led = {};
+  try {
+    led = JSON.parse(fs.readFileSync(LEDGER_PATH, 'utf8'));
+  } catch {
+    /* 账本不存在/损坏 → 全零 */
+  }
+  const today = typeof led.date === 'string' && led.date.length > 0 ? led.date : todayKey();
+  const todayUsage = typeof led.todayUsage === 'number' && isFinite(led.todayUsage) ? led.todayUsage : 0;
+  const todayProviders = Array.isArray(led.todayProviders) ? led.todayProviders : [];
+  const history = Object.entries(led.history || {})
+    .map(([date, total]) => ({
+      date,
+      total: Number(total) || 0,
+      providers: Array.isArray(led.historyProviders && led.historyProviders[date]) ? led.historyProviders[date] : [],
+    }))
+    .filter((h) => h.date !== today)
+    .sort((a, b) => (a.date < b.date ? 1 : -1));
+  let maxDay = null;
+  for (const h of history) if (h.total > 0 && (maxDay === null || h.total > maxDay.total)) maxDay = h;
+  if (todayUsage > 0 && (maxDay === null || todayUsage > maxDay.total)) maxDay = { date: today, total: todayUsage };
+  return { ok: true, today, todayUsage, todayProviders, history, maxDay };
+}
+
+/**
+ * 资源清单（GET /assets-list）：动画遍历 ANIME_DIR 分类文件夹、音效扫描 SOUND_DIR *.mp3。
+ */
+function listUserAssets() {
+  const anime = [];
+  for (const folder of ASSET_ANIME_FOLDERS) {
+    let files = [];
+    try {
+      files = fs.readdirSync(path.join(animeRoot(), folder));
+    } catch {
+      continue; // 文件夹不存在：跳过
+    }
+    for (const f of files) {
+      const lower = f.toLowerCase();
+      if (!ASSET_ANIME_EXTS.some((e) => lower.endsWith(e))) continue;
+      let size = 0;
+      try {
+        size = fs.statSync(path.join(animeRoot(), folder, f)).size;
+      } catch {
+        /* 大小读取失败按 0 */
+      }
+      anime.push({ folder, name: f, size });
+    }
+  }
+  anime.sort((a, b) => (a.folder + '/' + a.name).localeCompare(b.folder + '/' + b.name, 'zh'));
+  const sounds = [];
+  try {
+    for (const f of fs.readdirSync(SOUND_DIR)) {
+      if (!/\.mp3$/i.test(f) || !isValidAssetName(f)) continue;
+      let size = 0;
+      try {
+        size = fs.statSync(path.join(SOUND_DIR, f)).size;
+      } catch {
+        /* 大小读取失败按 0 */
+      }
+      sounds.push({ folder: '', name: f, size });
+    }
+  } catch {
+    /* 目录不存在：无音效 */
+  }
+  sounds.sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+  return { ok: true, anime, sounds };
+}
+
+/**
+ * 删除用户资源（DELETE /asset）：严格白名单校验（kind/folder/name），防路径穿越。
+ * anime → ANIME_DIR/<分类文件夹>/<文件名>；sound → SOUND_DIR/<文件名>（仅 .mp3）。
+ * @returns { ok: true } 成功（文件不存在也视为成功）；{ ok: false, error } 参数非法
+ */
+function deleteUserAsset(kind, folder, name) {
+  if (kind !== 'anime' && kind !== 'sound') return { ok: false, error: 'kind 非法(anime | sound)' };
+  if (!isValidAssetName(name)) return { ok: false, error: 'name 非法' };
+  let target;
+  if (kind === 'anime') {
+    if (!ASSET_ANIME_FOLDERS.includes(folder)) return { ok: false, error: 'folder 非法' };
+    const lower = name.toLowerCase();
+    if (!ASSET_ANIME_EXTS.some((e) => lower.endsWith(e))) return { ok: false, error: '扩展名不支持' };
+    target = path.join(animeRoot(), folder, name);
+  } else {
+    if (!/\.mp3$/i.test(name)) return { ok: false, error: '音效仅支持 .mp3' };
+    target = path.join(SOUND_DIR, name);
+  }
+  try {
+    fs.rmSync(target, { force: true });
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+  return { ok: true };
 }
 
 // ==================== HTTP 服务 ====================
@@ -713,10 +1158,19 @@ function animeChanged() {
  * 启动动画文件夹监听（fs.watch 递归：文件增删改名即时感知，无轮询、无额外权限）。
  * macOS 走 FSEvents、Windows 走 ReadDirectoryChangesW，均为系统原生事件。
  * 注意：网络盘/部分移动介质可能不投递事件——客户端另有每小时兜底扫描。
+ * 提供商切换时重新调用本函数：关闭旧 watcher、指向新提供商根目录。
  */
+let animeWatcher = null;
 function watchAnimeDir() {
   try {
-    fs.watch(ANIME_DIR, { recursive: true }, (_event, _name) => animeChanged());
+    if (animeWatcher) {
+      try {
+        animeWatcher.close();
+      } catch {
+        /* 旧 watcher 已失效：忽略 */
+      }
+    }
+    animeWatcher = fs.watch(animeRoot(), { recursive: true }, (_event, _name) => animeChanged());
   } catch {
     /* 目录监听失败（如网络盘）：客户端每小时兜底扫描仍可生效 */
   }
@@ -726,9 +1180,14 @@ function watchAnimeDir() {
 function startServer() {
   return new Promise((resolve) => {
     migrateUserData(); // 旧插件共享目录 → DeepSeek.Pet 独立目录（文件级迁移，不覆盖）
+    // 提供商层初始化：旧平铺布局迁入 anime/deepseek/，再按当前提供商定位动画根
+    currentAnimeProvider = readWidgetSettings().provider || 'deepseek';
+    migrateToProviderLayout();
     migrateAnimeFolders();
     seedBuiltinSounds();
     seedAnimeDirs();
+    ensureProviderSkeleton(path.join(ANIME_DIR, providerFolderName('deepseek')));
+    ensureProviderSkeleton(animeRoot()); // 非 deepseek 提供商：只建空骨架（素材由用户放入）
     watchAnimeDir(); // 动画文件夹文件系统监听（播种完成后才挂接，避免自触发）
     const server = http.createServer(async (req, res) => {
       try {
@@ -740,16 +1199,20 @@ function startServer() {
 
         // ---- 独立版应用页面（非宠物路由） ----
         if (!isPetRoute) {
-          if (rest === '' || rest === 'index.html') return sendFile(res, path.join(__dirname, 'index.html'), 'text/html; charset=utf-8');
-          if (rest === 'renderer.js') return sendFile(res, path.join(__dirname, '..', 'dist', 'renderer.js'), 'text/javascript; charset=utf-8');
+          if (rest === '' || rest === 'index.html')
+            return sendFile(res, path.join(__dirname, 'index.html'), 'text/html; charset=utf-8');
+          if (rest === 'renderer.js')
+            return sendFile(res, path.join(__dirname, '..', 'dist', 'renderer.js'), 'text/javascript; charset=utf-8');
           return sendJson(res, 404, { error: 'not found' });
         }
 
         // ---- 宠物路由（与插件版 host 同构） ----
         // 应用页面（宠物窗口加载地址 http://127.0.0.1:<port>/dsh-pet-7340/，与根路径双入口）
-        if (rest === '' || rest === 'index.html') return sendFile(res, path.join(__dirname, 'index.html'), 'text/html; charset=utf-8');
+        if (rest === '' || rest === 'index.html')
+          return sendFile(res, path.join(__dirname, 'index.html'), 'text/html; charset=utf-8');
         // 宠物默认配置层（包内 config.jsonc）
-        if (rest === 'config.jsonc') return sendFile(res, path.join(ASSET_DIR, 'config.jsonc'), 'application/json; charset=utf-8');
+        if (rest === 'config.jsonc')
+          return sendFile(res, path.join(ASSET_DIR, 'config.jsonc'), 'application/json; charset=utf-8');
         // 用户覆盖配置层（main-config.json；缺失 → 空对象回落默认）
         if (rest === 'config') {
           if (req.method === 'GET') {
@@ -771,17 +1234,49 @@ function startServer() {
         if (rest === 'balance/trigger') return sendJson(res, 200, { ok: true });
         // 挂件设置
         if (rest === 'widget-settings') {
-          if (req.method === 'GET') return sendJson(res, 200, readWidgetSettings());
+          if (req.method === 'GET') {
+            const s = readWidgetSettings();
+            return sendJson(res, 200, { ...s, balanceSupported: PROVIDER_TEMPLATES[s.provider]?.balance != null });
+          }
           if (req.method === 'PUT') {
             try {
               const body = await readBody(req);
+              const prevProvider = readWidgetSettings().provider || 'deepseek';
               const merged = writeWidgetSettings(JSON.parse(body));
-              return sendJson(res, 200, { ok: true, settings: merged });
+              // 提供商切换：动画根目录跟随（建骨架 → 重监听新目录 → SSE 广播，客户端自动重扫动画池）
+              if (merged.provider !== prevProvider) {
+                currentAnimeProvider = merged.provider;
+                ensureProviderSkeleton(animeRoot());
+                watchAnimeDir();
+                animeChanged();
+              }
+              return sendJson(res, 200, {
+                ok: true,
+                settings: { ...merged, balanceSupported: PROVIDER_TEMPLATES[merged.provider]?.balance != null },
+              });
             } catch {
               return sendJson(res, 400, { error: 'invalid JSON body' });
             }
           }
           return sendJson(res, 405, { error: 'method not allowed' });
+        }
+        // 用量记录（移植自插件 A v0.3.0）：账本汇总（今日 + 近 30 天 + 峰值日）
+        if (rest === 'usage-records') {
+          if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
+          return sendJson(res, 200, usageRecordsPayload());
+        }
+        // 资源管理（移植自插件 A v0.3.0）：清单 + 删除（严格校验防路径穿越）
+        if (rest === 'assets-list') {
+          if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
+          return sendJson(res, 200, listUserAssets());
+        }
+        if (rest === 'asset') {
+          if (req.method !== 'DELETE') return sendJson(res, 405, { error: 'method not allowed' });
+          const kind = url.searchParams.get('kind');
+          const folder = url.searchParams.get('folder') || '';
+          const name = url.searchParams.get('name') || '';
+          const r = deleteUserAsset(kind, folder, name);
+          return sendJson(res, r.ok ? 200 : 400, r.ok ? { ok: true } : { ok: false, error: r.error });
         }
         // 音效列表（每次打开菜单实时扫描）
         if (rest === 'sound-sets') return sendJson(res, 200, { sets: scanSoundSets() });
@@ -792,38 +1287,44 @@ function startServer() {
           if (!file) return sendJson(res, 404, { error: 'sound set not found: ' + name });
           return sendFile(res, file, 'audio/mpeg');
         }
-        // 插件本地 API key（GET 只回 hasKey，绝不回传 key 本体）
+        // 插件本地 API key（GET 只回 hasKey，绝不回传 key 本体；多服务商：按 ?provider= 或 body.provider 操作）
         if (rest === 'api-key') {
-          if (req.method === 'GET') return sendJson(res, 200, { hasKey: !!readApiKey() });
+          if (req.method === 'GET') {
+            const provider = url.searchParams.get('provider') || 'deepseek';
+            if (!/^[a-z0-9_-]{1,32}$/.test(provider)) return sendJson(res, 400, { error: 'provider 非法' });
+            return sendJson(res, 200, { hasKey: !!readApiKey(provider) });
+          }
           if (req.method === 'PUT') {
             try {
               const body = JSON.parse(await readBody(req));
+              // provider 优先 query（新 client），body.provider 兜底（兼容旧包）
+              const provider =
+                url.searchParams.get('provider') ||
+                (typeof body.provider === 'string' ? body.provider : '') ||
+                'deepseek';
+              if (!/^[a-z0-9_-]{1,32}$/.test(provider)) return sendJson(res, 400, { error: 'provider 非法' });
               const key = typeof body.key === 'string' ? body.key.trim() : '';
-              if (!key || key.length > 512) return sendJson(res, 400, { error: 'key 非法（非空、≤512 字符）' });
-              fs.mkdirSync(USER_DATA, { recursive: true });
-              fs.writeFileSync(API_KEY_PATH, JSON.stringify({ key }), { mode: 0o600 });
+              if (!key || key.length > 512) return sendJson(res, 400, { error: 'key 非法(非空、≤512 字符)' });
+              writeApiKey(provider, key);
+              // 自定义提供方：接口地址一并落 widget-settings（余额查询拼接用）
+              if (provider === 'custom' && typeof body.baseUrl === 'string') {
+                const merged2 = writeWidgetSettings({ customBaseUrl: body.baseUrl });
+                return sendJson(res, 200, { ok: true, hasKey: true, customBaseUrl: merged2.customBaseUrl });
+              }
               return sendJson(res, 200, { ok: true, hasKey: true });
             } catch {
               return sendJson(res, 400, { error: 'invalid JSON body' });
             }
           }
-          if (req.method === 'DELETE') {
-            try {
-              fs.rmSync(API_KEY_PATH, { force: true });
-            } catch {
-              /* 不存在也视为成功 */
-            }
-            return sendJson(res, 200, { ok: true, hasKey: false });
-          }
           return sendJson(res, 405, { error: 'method not allowed' });
         }
-        // 打开动画文件夹（DIY 入口）：macOS 用 open、Windows 用 explorer
+        // 打开动画文件夹（DIY 入口）：macOS 用 open、Windows 用 explorer；打开当前提供商的动画目录
         if (rest === 'open-anime-dir') {
           if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
           try {
-            fs.mkdirSync(ANIME_DIR, { recursive: true });
-            if (process.platform === 'win32') execFile('explorer', [ANIME_DIR]);
-            else execFile('open', [ANIME_DIR]);
+            ensureProviderSkeleton(animeRoot());
+            if (process.platform === 'win32') execFile('explorer', [animeRoot()]);
+            else execFile('open', [animeRoot()]);
             return sendJson(res, 200, { ok: true });
           } catch (e) {
             return sendJson(res, 500, { error: String(e) });
@@ -859,7 +1360,7 @@ function startServer() {
           for (const folder of new Set(ANIME_FOLDER_MAP.values())) {
             const names = new Set();
             try {
-              for (const f of fs.readdirSync(path.join(ANIME_DIR, folder))) {
+              for (const f of fs.readdirSync(path.join(animeRoot(), folder))) {
                 const lower = f.toLowerCase();
                 if (EXTS.some((e) => lower.endsWith(e))) names.add(f); // 完整文件名（含扩展名，驱动渲染路径分派）
               }
@@ -883,10 +1384,9 @@ function startServer() {
           const ext = (name.match(/\.(webm|mov|gif|png|apng)$/i) || [])[1];
           const base = ext ? name.slice(0, -(ext.length + 1)) : name; // 映射键为不带扩展名的动画名
           const folder = ANIME_FOLDER_MAP.get(base);
-          const mime =
-            ext === 'gif' ? 'image/gif' : ext === 'png' || ext === 'apng' ? 'image/png' : 'video/webm';
+          const mime = ext === 'gif' ? 'image/gif' : ext === 'png' || ext === 'apng' ? 'image/png' : 'video/webm';
           if (folder) {
-            const extPath = path.join(ANIME_DIR, folder, name);
+            const extPath = path.join(animeRoot(), folder, name);
             if (fs.existsSync(extPath)) return sendFile(res, extPath, mime);
           }
           // DIY 文件（自定义名，不在配置映射中）：反向扫描所有类别文件夹定位
@@ -914,7 +1414,10 @@ function startServer() {
         return sendJson(res, 500, { error: e instanceof Error ? e.message : String(e) });
       }
     });
-    server.listen(0, '127.0.0.1', () => {
+    // 端口：默认随机空闲（正式应用每次启动随机端口，主进程转告渲染层）；
+    // 预览/调试场景可用环境变量 DSH_PET_PORT 固定端口（预览窗地址一次拉起长期有效）
+    const port = process.env.DSH_PET_PORT ? Number(process.env.DSH_PET_PORT) : 0;
+    server.listen(port, '127.0.0.1', () => {
       resolve({ port: server.address().port, server });
     });
   });

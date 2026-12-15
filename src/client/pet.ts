@@ -34,14 +34,16 @@ import {
   ensureMenu,
   getWidgetSettings,
   loadWidgetSettings,
+  onBubbleSettingChanged,
   onScaleChanged,
   onSettingsLoaded,
   onUsageModeChanged,
   petPressDown,
   petPressUp,
   toggleMenu,
+  toggleMenuFromRightClick,
 } from './menu';
-import { openApiPopup, setFolderOpenedListener } from './menu';
+import { openApiPopup, setFolderOpenedListener, setProviderError } from './menu';
 import {
   CANVAS_H,
   EDGE_M_B,
@@ -116,7 +118,8 @@ function gifDuration(bytes: Uint8Array): number {
         j += size;
       }
       i = j + 1;
-    } else if (b === 0x3b) break; // 文件结束符
+    } else if (b === 0x3b)
+      break; // 文件结束符
     else if (b === 0x2c) {
       // 图像描述符：2c + 9 字节 + 局部色表(可选) + LZW 最小码长(1) + 数据子块…
       const packed = read(i + 9);
@@ -260,26 +263,25 @@ export function makePetUI(rt: {
       let timer: number | null = null;
       let debounce: number | null = null;
       let es: EventSource | null = null;
-      let lastCounts: Record<string, number> | null = null; // 上次各文件夹文件数（null=尚未扫描）
+      let lastData: string | null = null; // 上次扫描的清单序列化（null=尚未扫描；内容对比，文件名变化也算变化）
 
-      /** 拉取一次动画文件夹清单；仅在数量有变化时应用（首次视为变化） */
+      /** 拉取一次动画文件夹清单；仅在内容有变化时应用（首次视为变化） */
       const refresh = async (): Promise<void> => {
         try {
           const r = await fetch('/dsh-pet-7340/anime-files');
           if (!r.ok) return;
           const data = (await r.json()) as Record<string, string[]>;
           if (!alive) return;
-          const counts: Record<string, number> = {};
-          for (const k of Object.keys(data)) counts[k] = Array.isArray(data[k]) ? data[k].length : 0;
-          const changed = lastCounts === null || JSON.stringify(counts) !== JSON.stringify(lastCounts);
-          lastCounts = counts;
-          if (changed) {
-            setAnimeDir((prev) => ({
-              idle: Array.isArray(data['待机']) && data['待机'].length ? data['待机'] : prev.idle,
-              turn: Array.isArray(data['转身']) && data['转身'].length ? data['转身'] : prev.turn,
-              drag: Array.isArray(data['拖曳']) && data['拖曳'].length ? data['拖曳'] : prev.drag,
-            }));
-          }
+          // 内容级对比（而非各文件夹文件数）：提供商切换后不同素材文件数可能恰好相同，
+          // 仅按数量判断会漏掉切换；全量文件名序列化对比才能识别任何增删改名
+          const sig = JSON.stringify(data);
+          if (lastData === sig) return;
+          lastData = sig;
+          setAnimeDir((prev) => ({
+            idle: Array.isArray(data['待机']) && data['待机'].length ? data['待机'] : prev.idle,
+            turn: Array.isArray(data['转身']) && data['转身'].length ? data['转身'] : prev.turn,
+            drag: Array.isArray(data['拖曳']) && data['拖曳'].length ? data['拖曳'] : prev.drag,
+          }));
         } catch {
           /* 服务未就绪等瞬时故障：保持现有清单（下一次事件/兜底扫描重试） */
         }
@@ -339,6 +341,10 @@ export function makePetUI(rt: {
     // 余额气泡显隐（事件触发时显示，10s 后定时自动消失）
     const [bubbleOn, setBubbleOn] = useState(false);
     const bubbleTimerRef = useRef<number | null>(null);
+    // 气泡全局开关的渲染镜像（menu.ts 设置值）：菜单切换开关/样式时经订阅回调同步，
+    // 保证气泡显隐与文案即时跟随（全局开关关闭时，连事件触发的临时显示也压住）
+    const [settingsBubbleOn, setSettingsBubbleOn] = useState(getWidgetSettings().bubbleOn);
+    useEffect(() => onBubbleSettingChanged(() => setSettingsBubbleOn(getWidgetSettings().bubbleOn)), []);
 
     // 配置变化即时跟随（容器重新合并 / 设置页保存后通过 petBridge.sync 触发）
     useEffect(() => {
@@ -571,6 +577,10 @@ export function makePetUI(rt: {
           manualRefreshRef.current = false;
           openApiPopup(); // 自动弹设置框引导填写
           setBubbleOn(true); // 同时亮气泡提示（气泡文本组件会显示缺 key 的友好文案）
+          // 与余额事件分支一致设定时器：缺 key 气泡由 missingKey 强制常显（渲染条件），
+          // 此定时器只防「保存错 key → 查询失败」后 bubbleOn 残留常亮不熄
+          if (bubbleTimerRef.current !== null) window.clearTimeout(bubbleTimerRef.current);
+          bubbleTimerRef.current = window.setTimeout(() => setBubbleOn(false), BUBBLE_DURATION_MS);
         }
         return;
       }
@@ -936,8 +946,10 @@ export function makePetUI(rt: {
     /**
      * 按压：记录起点与指针相对中心偏移、抓取 pointer capture、停掉在途移动与链间隔、
      * 播按压音效并进入 active 状态（尚未判定为拖拽）。
+     * 右键（button!==0）直接忽略：右键交给 contextmenu 唤出菜单，不触发按压/拖拽。
      */
     const handlePointerDown = (e: ReactNS.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return; // 仅左键进入按压/拖拽流程（右键=菜单，中键忽略）
       e.currentTarget.classList.add('dragging');
       stopMove();
       cancelChainTimer(); // 拖拽开始：取消动画链间隔
@@ -1040,6 +1052,19 @@ export function makePetUI(rt: {
     };
     /** 双击：仅触发余额刷新（余额动画 + 气泡由 balanceTick effect 按档位播放） */
     const manualRefreshRef = useRef(false); // 标记本次刷新是否为用户双击触发（缺 key 时据此弹 API 设置框）
+    /**
+     * 右键宠物：唤出菜单（移植自插件 A v0.3.0「隐藏菜单按钮」的右键唤出路径）。
+     * 锚点 = 点击位置（20px 小矩形），菜单按 positionMenu 规则在点击处上方弹出
+     * （上方空间不足自动翻转到下方）。与汉堡按钮共用同一菜单面板，行为一致。
+     * 经 toggleMenuFromRightClick 走：吞掉「面板内右键关闭」的 contextmenu 穿透重开。
+     */
+    const handleContextMenu = (e: ReactNS.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault(); // 阻止浏览器原生右键菜单
+      e.stopPropagation();
+      const x = e.clientX;
+      const y = e.clientY;
+      toggleMenuFromRightClick({ left: x - 10, top: y - 10, right: x + 10, bottom: y + 10 });
+    };
     const handleDoubleClick = () => {
       if (clickTimerRef.current !== null) {
         window.clearTimeout(clickTimerRef.current);
@@ -1053,9 +1078,12 @@ export function makePetUI(rt: {
       }
     };
     // 卸载清理：单击判定定时器（防组件销毁后误触发）
-    useEffect(() => () => {
-      if (clickTimerRef.current !== null) window.clearTimeout(clickTimerRef.current);
-    }, []);
+    useEffect(
+      () => () => {
+        if (clickTimerRef.current !== null) window.clearTimeout(clickTimerRef.current);
+      },
+      [],
+    );
 
     // ---- 统一贴边边界（所有动画共用固定边距+安全垫：位置永不因动画切换而跳动）----
     // 与 tryMove 的左右边界（centerX 口径）不同，这里是 root 层 left/top 口径的钳制区间：
@@ -1095,8 +1123,7 @@ export function makePetUI(rt: {
           const stageH = (eff * 9) / 16;
           const mx = margin.x;
           const my = margin.y;
-          const left =
-            corner === 'top-left' || corner === 'bottom-left' ? pr.x + mx : pr.x + pr.width - mx - stageW;
+          const left = corner === 'top-left' || corner === 'bottom-left' ? pr.x + mx : pr.x + pr.width - mx - stageW;
           const top = corner === 'top-left' || corner === 'top-right' ? pr.y + my : pr.y + pr.height - my - stageH;
           return { left: left + 'px', top: top + 'px', right: 'auto', bottom: 'auto' };
         })();
@@ -1117,24 +1144,44 @@ export function makePetUI(rt: {
       onPointerMove: handlePointerMove,
       onPointerUp: handlePointerUp,
       onPointerCancel: handlePointerUp,
+      onContextMenu: handleContextMenu,
       title: 'DeepSeek娘',
     };
     // DOM 结构：root(定位层) > [余额气泡(条件渲染)、汉堡菜单按钮、stage(舞台) > [videoA、videoB、hit]]
     // 注意：h 的第二个参数（props）恒为对象；children 内条件不满足处传 null（children 允许 null，props 不允许）
+    // 缺 key 状态（credential-missing）：配置引导气泡强制常显，无视局部/全局气泡开关，直到 API 配置完成
+    const missingKey = balance !== null && !balance.ok && balance.reason === 'credential-missing';
+    // 字重三档：小字号下高字重笔画糊成一团，按宠物实际宽度自动降档（气泡样式引用这些变量；
+    // 数字与标签本就 regular 400 无需降，只作用于粗体的峰/谷标注与告警行）
+    // eff = 462 × scale（scale 滑块范围 0.6–2.5，即 eff 277–1155px）：
+    // eff >= 462px 正常档；330~462px 小字档；<330px 极小字档
+    const wt =
+      eff >= 462 ? { tier: 700, alert: 700 } : eff >= 330 ? { tier: 600, alert: 600 } : { tier: 550, alert: 550 };
     return h('div', {
       ref: rootRef,
       className: 'dsh-pet-root',
       'data-corner': corner,
       'data-facing': facing,
       style: Object.assign(
-        { '--dsh-pet-size': eff + 'px', '--dsh-pet-mx': margin.x + 'px', '--dsh-pet-my': margin.y + 'px' },
+        {
+          '--dsh-pet-size': eff + 'px',
+          '--dsh-pet-mx': margin.x + 'px',
+          '--dsh-pet-my': margin.y + 'px',
+          '--dsh-pet-tier-weight': wt.tier,
+          '--dsh-pet-alert-weight': wt.alert,
+        },
         rootStyle,
       ),
       children: [
-        // 余额气泡（启用余额功能的宠物：bubbleOn 时渲染；数据为 null 显示「加载中…」，失败显示原因）
-        cfg.balanceEnabled && bubbleOn ? h(BalanceBubble, { state: balance, on: bubbleOn }) : null,
+        // 余额气泡（启用余额功能的宠物：局部 bubbleOn 且全局开关 settingsBubbleOn 均开时才渲染；
+        // missingKey 时强制常显——配置引导气泡必须可见，直到 API 配置完成；
+        // 数据为 null 显示「加载中…」，失败显示原因）
+        cfg.balanceEnabled && (missingKey || (bubbleOn && settingsBubbleOn))
+          ? h(BalanceBubble, { key: 'bubble', state: balance, on: missingKey || bubbleOn })
+          : null,
         // 汉堡菜单按钮（移植自插件 A：悬停显示、点击弹出菜单面板）
         h('button', {
+          key: 'menubtn',
           type: 'button',
           className: 'dsh-pet-menu-btn',
           title: '菜单',
@@ -1143,18 +1190,22 @@ export function makePetUI(rt: {
             const r = e.currentTarget.getBoundingClientRect();
             toggleMenu({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
           },
-          children: [h('span', {}), h('span', {}), h('span', {})],
+          children: [h('span', { key: 'mb1' }), h('span', { key: 'mb2' }), h('span', { key: 'mb3' })],
         }),
         h('div', {
+          key: 'stage',
           ref: stageRef,
           className: 'dsh-pet-stage',
           style: stageStyle,
           children: [
-            h('video', Object.assign({}, commonVideoProps, { ref: videoARef, className: 'dsh-pet-video is-front' })),
-            h('video', Object.assign({}, commonVideoProps, { ref: videoBRef, className: 'dsh-pet-video' })),
-            h('img', { ref: imgARef, className: 'dsh-pet-img', alt: '', draggable: false }),
-            h('img', { ref: imgBRef, className: 'dsh-pet-img', alt: '', draggable: false }),
-            h('div', hitProps),
+            h(
+              'video',
+              Object.assign({}, commonVideoProps, { key: 'va', ref: videoARef, className: 'dsh-pet-video is-front' }),
+            ),
+            h('video', Object.assign({}, commonVideoProps, { key: 'vb', ref: videoBRef, className: 'dsh-pet-video' })),
+            h('img', { key: 'ia', ref: imgARef, className: 'dsh-pet-img', alt: '', draggable: false }),
+            h('img', { key: 'ib', ref: imgBRef, className: 'dsh-pet-img', alt: '', draggable: false }),
+            h('div', Object.assign({}, hitProps, { key: 'hit' })),
           ],
         }),
       ],
@@ -1182,8 +1233,12 @@ export function makePetUI(rt: {
       try {
         const state = await fetchBalanceState();
         setBalance(state);
-        if (state.ok) setBalanceTick((t) => t + 1);
-        else if (state.reason !== 'unsupported') {
+        // 提供行下拉错误态（与气泡数据同源）：失败原因同步给菜单，下拉框变淡洋红底
+        setProviderError(state.ok ? null : (state.reason ?? null));
+        // 成功与失败都递增 tick：成功驱动档位动画；失败驱动 PetCard 的失败分支
+        // （双击缺 key 时自动弹 API 设置框 + 亮气泡；其余失败静默，见 PetCard effect）
+        setBalanceTick((t) => t + 1);
+        if (!state.ok && state.reason !== 'unsupported') {
           console.error('[dsh-pet] 余额查询失败 reason=' + state.reason + (state.message ? ' ' + state.message : ''));
         }
       } catch (e) {

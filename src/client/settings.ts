@@ -54,16 +54,16 @@ export const NS = 'pet.config';
  * 否则英文环境 t() 返回 undefined 直接渲染到界面上） */
 export const zh = {
   nav: '桌宠配置',
-  intro: '管理多个桌宠：每个宠物可独立设置大小与位置（保存后即时生效）。',
+  intro: '管理多个桌宠:每个宠物可独立设置大小与位置(保存后即时生效)。',
   petsLabel: '宠物列表',
   add: '添加宠物',
   remove: '删除',
-  confirmRemove: '确定删除宠物「{id}」吗？',
+  confirmRemove: '确定删除宠物「{id}」吗?',
   confirmTitle: '确认操作',
   cancel: '取消',
   atLeastOne: '至少保留一个宠物。',
-  emptyPets: '暂无宠物，点击「添加宠物」创建。',
-  sizeLabel: '大小（宽度 px）',
+  emptyPets: '暂无宠物,点击「添加宠物」创建。',
+  sizeLabel: '大小(宽度 px)',
   sizeHint: '高度自动 = 宽度 × 9/16。',
   balanceEnabled: '余额功能',
   balanceEnabledHint: '启用后该宠物触发余额动画并显示余额气泡。',
@@ -76,26 +76,26 @@ export const zh = {
   marginY: '垂直偏移',
   save: '保存',
   reset: '恢复默认',
-  confirmReset: '确定恢复默认吗？将删除整个用户配置（含自定义的动画池与播放权重）。',
-  resetHint: '「重置」会删除整个用户配置（含自定义的动画池与播放权重），不只是宠物列表。',
-  configMeta: '高级配置（文件）',
-  configMetaHint: '用户配置可覆盖宠物列表 / 动画池 / 播放权重，修改后刷新或重启生效；默认配置为完整参考。',
-  defaultConfig: '默认配置（只读，完整参考）',
-  userConfig: '用户配置（自定义覆盖）',
-  animationDir: '动画素材目录（可自定义/扩充动画）',
-  saved: '已保存，桌宠即时生效。',
+  confirmReset: '确定恢复默认吗?将删除整个用户配置(含自定义的动画池与播放权重)。',
+  resetHint: '「重置」会删除整个用户配置(含自定义的动画池与播放权重),不只是宠物列表。',
+  configMeta: '高级配置(文件)',
+  configMetaHint: '用户配置可覆盖宠物列表 / 动画池 / 播放权重,修改后刷新或重启生效;默认配置为完整参考。',
+  defaultConfig: '默认配置(只读,完整参考)',
+  userConfig: '用户配置(自定义覆盖)',
+  animationDir: '动画素材目录(可自定义/扩充动画)',
+  saved: '已保存,桌宠即时生效。',
   loadError: '加载配置失败',
-  invalid: '请检查输入：大小需为正数，边距可为任意数字。',
+  invalid: '请检查输入:大小需为正数,边距可为任意数字。',
   busy: '保存中…',
   notifyToggle: '系统通知',
-  notifyToggleHint: '对话完成 / 生成失败 / 权限申请 / 用户选择，在窗口失焦时弹出系统级通知（桌面右下角）。',
+  notifyToggleHint: '对话完成 / 生成失败 / 权限申请 / 用户选择,在窗口失焦时弹出系统级通知(桌面右下角)。',
   notifyGetPermission: '获取权限',
-  notifyPermissionOk: '已获得通知权限，右下角出现测试通知。',
-  notifyDenyUnsupported: '当前环境不支持系统通知（浏览器无 Notification API）。',
+  notifyPermissionOk: '已获得通知权限,右下角出现测试通知。',
+  notifyDenyUnsupported: '当前环境不支持系统通知(浏览器无 Notification API)。',
   notifyDenyBlocked: '通知权限已被浏览器标记为「阻止」。',
   notifyDenyRejected: '你在权限询问弹窗中选择了「阻止」。',
   notifyDenyError: '申请权限时出错',
-  notifyGuide: '引导：点击地址栏左侧 🔒/ⓘ →「网站设置」→「通知」→ 改为「允许」，刷新页面后重试。',
+  notifyGuide: '引导:点击地址栏左侧 🔒/ⓘ →「网站设置」→「通知」→ 改为「允许」,刷新页面后重试。',
 };
 
 /** 英文文案表：与 zh 键一一对应（改文案时两表同步维护） */
@@ -316,7 +316,7 @@ export function makePetConfigSection(rt: {
               ? t('notifyDenyBlocked')
               : r.reason === 'rejected'
                 ? t('notifyDenyRejected')
-                : t('notifyDenyError') + (r.message ? '：' + r.message : '');
+                : t('notifyDenyError') + (r.message ? ':' + r.message : '');
         setPermMsg({ kind: 'err', text: reason + (r.reason === 'unsupported' ? '' : ' ' + t('notifyGuide')) });
         return;
       }
@@ -833,15 +833,15 @@ export function makePetConfigSection(rt: {
                 h('div', { style: { fontSize: '12px', lineHeight: '20px' }, children: t('configMetaHint') }),
                 h('div', {
                   style: { fontSize: '12px', lineHeight: '18px', wordBreak: 'break-all' },
-                  children: t('defaultConfig') + '：' + paths.default,
+                  children: t('defaultConfig') + ':' + paths.default,
                 }),
                 h('div', {
                   style: { fontSize: '12px', lineHeight: '18px', wordBreak: 'break-all' },
-                  children: t('userConfig') + '：' + paths.user,
+                  children: t('userConfig') + ':' + paths.user,
                 }),
                 h('div', {
                   style: { fontSize: '12px', lineHeight: '18px', wordBreak: 'break-all' },
-                  children: t('animationDir') + '：' + paths.animations,
+                  children: t('animationDir') + ':' + paths.animations,
                 }),
               ],
             })

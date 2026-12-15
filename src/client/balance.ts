@@ -60,6 +60,13 @@ export interface RawBalanceResult {
     /** 今日已用金额（元）；非法/缺失回落 null（气泡不显示该行） */
     todayUsage?: unknown;
   };
+  /** 移植自插件 A v0.3.0 的预警/预算判定（host 按设置算好，client 只展示） */
+  alerts?: {
+    /** 余额预警（alertOn 且余额低于阈值时触发） */
+    alert?: { on: boolean; threshold: number; balance: number };
+    /** 今日预算超支（budgetOn 且今日已用超限时触发） */
+    budget?: { on: boolean; limit: number; todayUsage: number };
+  };
 }
 
 /** 已解析的余额视图（client 展示 + 档位计算用）：
@@ -86,6 +93,11 @@ export interface BalanceView {
   toppedUp?: string;
   /** 今日已用（移植自插件 A）：ledger/token 模式金额（元）；opencode 或不可得为 null */
   usage?: { mode: 'ledger' | 'token'; todayUsage: number | null };
+  /** 预警/预算判定结果（移植自插件 A v0.3.0；host 已按设置算好，直接展示） */
+  alerts?: {
+    alert?: { on: boolean; threshold: number; balance: number };
+    budget?: { on: boolean; limit: number; todayUsage: number };
+  };
 }
 
 /** 无效（不支持/缺凭证/抓取失败）：显式标记，不静默。
@@ -181,13 +193,35 @@ export async function fetchBalanceState(): Promise<BalanceState> {
   if (raw.kind === 'deepseek') {
     const d = raw.data;
     if (!d || typeof d !== 'object') throw new Error('dsh-pet: /dsh-pet-7340/balance deepseek 数据非法');
-    // 今日已用（移植自插件 A）：ledger/token 金额；非法/缺失回落 null（气泡不显示该行）
+    // 今日已用（移植自插件 A）：ledger/token 金额；null（无余额接口厂商）保持 null，绝不转 0
     let usage: { mode: 'ledger' | 'token'; todayUsage: number | null } | undefined;
     if (raw.usage && typeof raw.usage === 'object') {
-      // mode 白名单（token 之外一律按 ledger）；todayUsage 强转数字，转不出回落 null
+      // mode 白名单（token 之外一律按 ledger）；todayUsage 仅数字类型可接受（null 保持 null）
       const mode = raw.usage.mode === 'token' ? 'token' : 'ledger';
-      const n = Number(raw.usage.todayUsage);
-      usage = { mode, todayUsage: Number.isFinite(n) ? n : null };
+      const u = raw.usage.todayUsage;
+      usage = { mode, todayUsage: typeof u === 'number' && Number.isFinite(u) ? u : null };
+    }
+    // 预警/预算判定（移植自插件 A v0.3.0）：逐字段软校验，非法条目丢弃（不展示假提醒）
+    let alerts: BalanceView['alerts'];
+    if (raw.alerts && typeof raw.alerts === 'object') {
+      const a = (raw.alerts as { alert?: unknown; budget?: unknown }).alert;
+      const b = (raw.alerts as { alert?: unknown; budget?: unknown }).budget;
+      alerts = {};
+      if (a && typeof a === 'object') {
+        const aa = a as { on?: unknown; threshold?: unknown; balance?: unknown };
+        const th = Number(aa.threshold);
+        const bal = Number(aa.balance);
+        if (aa.on === true && Number.isFinite(th) && Number.isFinite(bal))
+          alerts.alert = { on: true, threshold: th, balance: bal };
+      }
+      if (b && typeof b === 'object') {
+        const bb = b as { on?: unknown; limit?: unknown; todayUsage?: unknown };
+        const lim = Number(bb.limit);
+        const used = Number(bb.todayUsage);
+        if (bb.on === true && Number.isFinite(lim) && Number.isFinite(used))
+          alerts.budget = { on: true, limit: lim, todayUsage: used };
+      }
+      if (!alerts.alert && !alerts.budget) alerts = undefined;
     }
     return {
       provider,
@@ -198,6 +232,7 @@ export async function fetchBalanceState(): Promise<BalanceState> {
       granted: typeof d.granted === 'string' ? d.granted : undefined,
       toppedUp: typeof d.toppedUp === 'string' ? d.toppedUp : undefined,
       usage,
+      alerts,
     };
   }
   throw new Error('dsh-pet: /dsh-pet-7340/balance kind 非法');
@@ -372,4 +407,75 @@ export function deepseekPricingTier(now: Date = new Date()): PricingTier {
   const hour = Number(pick('hour'));
   if (weekday === 'Sat' || weekday === 'Sun') return 'idle'; // 周末全天低谷
   return (hour >= 9 && hour < 12) || (hour >= 14 && hour < 18) ? 'peak' : 'idle';
+}
+
+/** 峰谷文案样式（移植自插件 A v0.3.0 峰谷模块「显示样式」） */
+export type PeakStyle = 'default' | 'liangwen' | 'qiangqiang' | 'count' | 'mini';
+
+/** 北京时间的峰/谷切换点（工作日小时数；[9,12,14,18]，周末全天谷） */
+const BJ_SWITCH_HOURS = [9, 12, 14, 18] as const;
+
+/**
+ * 取北京时间当前「星期几 + 小时 + 分钟」（UTC+8 无夏令时，直接按 +8 偏移计算，
+ * 避免依赖 Intl 各环境实现差异）。
+ * @param now 待换算时刻
+ * @returns { weekday: 0(周日)-6(周六), hour: 0-23, minute: 0-59 }（北京时间）
+ */
+function beijingClock(now: Date): { weekday: number; hour: number; minute: number } {
+  const t = new Date(now.getTime() + 8 * 3600 * 1000);
+  return { weekday: t.getUTCDay(), hour: t.getUTCHours(), minute: t.getUTCMinutes() };
+}
+
+/**
+ * 计算距下一次峰/谷切换的倒计时文案（count 样式用）。
+ * 规则（北京时间）：工作日 9/12/14/18 点切换；周末全天谷、下周一 9:00 转高峰。
+ * @param now 当前时刻
+ * @returns 如「距高峰 2小时10分」「距低谷 25分」「周末谷价·周一9:00转高峰」
+ */
+export function peakCountdownText(now: Date = new Date()): string {
+  const c = beijingClock(now);
+  const isWeekend = c.weekday === 0 || c.weekday === 6;
+  if (isWeekend) {
+    // 周末全天谷：倒计时到周一 9:00 转高峰（周日=+1 天，周六=+2 天）
+    const daysToMon = c.weekday === 0 ? 1 : 2;
+    return '周末谷价·周一9:00转高峰' + (daysToMon > 1 ? '(剩' + daysToMon + '天)' : '');
+  }
+  // 工作日：找下一个切换点
+  const nowMin = c.hour * 60 + c.minute;
+  const switchMins = BJ_SWITCH_HOURS.map((h) => h * 60);
+  let target = -1;
+  for (const s of switchMins) {
+    if (s > nowMin) {
+      target = s;
+      break;
+    }
+  }
+  const toPeak = target === -1 || target === 9 * 60 || target === 14 * 60; // 9/14 点切到高峰
+  let delta: number;
+  if (target !== -1) {
+    delta = target - nowMin;
+  } else {
+    // 18:00 之后：次日 9:00 转高峰
+    delta = 24 * 60 - nowMin + 9 * 60;
+  }
+  const hh = Math.floor(delta / 60);
+  const mm = delta % 60;
+  const text = hh > 0 ? hh + '小时' + (mm > 0 ? mm + '分' : '') : mm + '分';
+  return '距' + (toPeak ? '高峰' : '低谷') + ' ' + text;
+}
+
+/**
+ * 按峰谷文案样式生成气泡里的档位标签文字。
+ * @param style 样式（menu.ts 设置页选择，持久化于 widget-settings.peakMode）
+ * @param tier 当前档位（peak/idle，来自 deepseekPricingTier）
+ * @param now 当前时刻（倒计时样式计算用；参数注入便于单测）
+ * @returns 标签文字：default=高峰时段/空闲时段、liangwen=梁文峰/梁文谷、
+ *          qiangqiang=!?峰峰?!/!?谷谷?!、count=倒计时文案、mini=峰/谷
+ */
+export function peakTierText(style: PeakStyle, tier: PricingTier, now: Date = new Date()): string {
+  if (style === 'count') return peakCountdownText(now);
+  if (style === 'liangwen') return tier === 'peak' ? '梁文峰' : '梁文谷';
+  if (style === 'qiangqiang') return tier === 'peak' ? '!?峰峰?!' : '!?谷谷?!';
+  if (style === 'default') return tier === 'peak' ? '高峰时段' : '空闲时段';
+  return tier === 'peak' ? '峰' : '谷'; // mini（默认）：保持既有外观
 }

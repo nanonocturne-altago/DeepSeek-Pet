@@ -1,6 +1,6 @@
-# Dock 图标隐藏问题 Handoff（给新对话）
+# macOS 程序坞图标隐藏问题（0.2.2 历史记录）
 
-> 背景会话（2026-09-14 深夜 → 09-15 凌晨）：先完成「归中」功能（已完成、已验证），随后攻坚 macOS「程序坞显示」隐藏按钮失效问题，至今**未完全解决**。用户要开新对话，本文档是交接。
+> 这里记录 2026 年 9 月 14 至 15 日的排查情况，当时隐藏程序坞图标仍未完全生效。0.2.3 的构建步骤见[项目构建说明](PROJECT_HANDOFF.md)。
 
 ## 一句话现状
 
@@ -8,10 +8,8 @@ macOS「程序坞显示」（隐藏 Dock 图标）按钮：**运行时方案全�
 
 ## 项目关键信息（快速对齐）
 
-- 项目：DeepSeekPet 桌宠（Electron 独立版 + DSH 插件版双构建），工作区 `/Users/dante/Agent_tools/Project_workspace/Prepared_files/Deepseek_pet_for_windows`
-- 交接文档 `PROJECT_HANDOFF.md`（新会话必读）、`update log.md`（用户会亲自润色）
+- 项目：DeepSeekPet 桌宠（Electron 独立版 + DSH 插件版双构建）
 - **Electron 40.10.2 定版**（31 不稳定、44 上隐藏完全失效）
-- 用户偏好：不自动打 Windows 包（明确要求才打包）；产物先本地验证再发 Release；凌晨工作节奏
 - 本会话已完成的「归中」功能（Windows 托盘右键 + macOS Dock 右键菜单，点宠物移到鼠标所在屏中心）已通过全部验证
 
 ## 问题演化史（避免新对话重踩坑）
